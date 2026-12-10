@@ -1,0 +1,80 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+credentials.json
+
+# Merchant data
+*.csv
+*.xlsx
+*.xls
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+
+# Scanner runtime
+merchant_grid_*/
+*.log
+logs/
+cache/
+output/
+results/
+backups/
+snapshots/
+*_snapshot_*/
+
+# Large files
+*.osm.pbf
+*.exe
+*.zip
+*.7z
+
+# Dependencies
+node_modules/
+
+# System files
+Thumbs.db
+.DS_Store
+
+# Additional local data and binaries
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+*.db-journal
+*.sqlite-journal
+*.xlsm
+*.pbf
+*.osm
+*.osm.gz
+*.osm.bz2
+*.gpkg
+*.dll
+*.msi
+*.pyd
+*.pem
+*.key
+*.pfx
+*.p12
+secrets.*
+!secrets.example.*
+checkpoint*.json
+*.overpass.json
+osm_test.json
+*.bak
+*.backup
+*.cache
+.cache/
+backup/
+snapshot/
