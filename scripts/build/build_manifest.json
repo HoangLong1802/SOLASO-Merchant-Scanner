@@ -1,0 +1,15 @@
+{
+  "version": "1.1.0",
+  "architecture": "AMD64",
+  "resources": [
+    "app.py", "convert.py", "adaptive_grid.py", "community_research.py",
+    "community_research_ui.py", "enrichment_queue.py", "excel_format.py",
+    "grid_scan.py", "local_osm.py", "location_geometry.py", "location_search.py",
+    "location_selector.py", "map_viewport.py", "merchant_database_ui.py",
+    "merchant_research.py", "merchant_research_ui.py", "merchant_store.py",
+    "recovery.py", "recovery_ui.py", "scan_history.py", "scan_resources.py", "osm_discovery_test.py",
+    "assets/templates/template.xlsx", "assets/desktop/solaso.ico", "services/gosom/google-maps-scraper.exe",
+    "scripts/maintenance/project_paths.py", "scripts/maintenance/cutover.py",
+    "scripts/maintenance/migration_inventory.py", "start_searxng.ps1"
+  ]
+}

@@ -2,6 +2,7 @@ import csv
 import json
 import math
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -44,6 +45,64 @@ class FakeProcess:
 
 
 class GridQueueScaleTests(unittest.TestCase):
+    def test_fast_cache_batches_do_not_resample_cpu_before_one_second(self):
+        with (patch.object(app.time, "monotonic", side_effect=[1.0, 1.2, 2.1]),
+              patch.object(app, "snapshot", side_effect=[{"cpu": 5.0}, {"cpu": 30.0}]) as sample):
+            scan = {}
+            self.assertEqual([app._grid_resources(scan)["cpu"] for _ in range(3)], [5.0, 5.0, 30.0])
+            self.assertEqual(sample.call_count, 2)
+
+    def test_parallel_cached_cells_commit_independently_without_source_launch(self):
+        layout, region = grid_for_size(2, 2)
+        from convert import SOURCE_FIELDS
+        from scan_history import ScanHistory
+
+        with (tempfile.TemporaryDirectory() as temporary, patch.object(app, "ROOT", Path(temporary)),
+              patch.object(app, "_launch_next_cell")):
+            scan = app.start_grid_scan(layout, ["Cafe"], 200, 1, None, {}, region)
+            try:
+                history = ScanHistory(Path(temporary) / "scan_history.sqlite3")
+                for index, cell in enumerate(scan["queue"].page(3)):
+                    path = Path(temporary) / f"fixture-{index}.csv"
+                    with path.open("w", encoding="utf-8", newline="") as stream:
+                        writer = csv.DictWriter(stream, (*dict.fromkeys(SOURCE_FIELDS.values()), "place_id"))
+                        writer.writeheader()
+                        writer.writerow({"title": f"Fixture {index}", "place_id": str(index),
+                                         "latitude": 10, "longitude": 106})
+                    history.record("historic", [], (history.signature(scan, cell, app.SCANNER), path))
+                barrier = threading.Barrier(3)
+                prepare = app._prepare_cached_csv
+
+                def simultaneous(path):
+                    barrier.wait(timeout=5)
+                    return prepare(path)
+
+                with (patch.object(app, "local_worker_count", return_value=4),
+                      patch.object(app, "_prepare_cached_csv", side_effect=simultaneous),
+                      patch.object(app.subprocess, "Popen") as source):
+                    self.assertTrue(app._reuse_cached_cells(scan, scan["queue"].next_pending(), history, {}))
+                    source.assert_not_called()
+                self.assertEqual(scan["cache_workers_last"], 3)
+                self.assertEqual(scan["queue"].counts(), {"done": 3, "pending": 1})
+                self.assertEqual(scan["merchant_store"].summary()["total"], 3)
+                self.assertTrue((Path(scan["run_dir"]) / "collected.csv").is_file())
+            finally:
+                app._release_job(scan)
+
+    def test_geometry_keeps_target_rows_outside_clipped_cell_and_rejects_invalid_points(self):
+        from shapely.geometry import Polygon, mapping
+
+        region = (10, 106, 11, 107)
+        cell = {"id": "fixture", "attempt": 1, "status": "done", "bounds": region,
+                "geometry": mapping(Polygon([(106, 10), (107, 10), (106, 11)]))}
+        points = [(10.2, 106.2), (10.9, 106.9), (106.2, 10.2)]
+        rows = [{"latitude": y, "longitude": x} for y, x in points]
+        scan = {"region_bounds": region, "record_batches": {"fixture:1": rows}}
+        app._save_cell_discovery_metrics(scan, cell)
+        metrics = cell["discovery_metrics"]
+        self.assertEqual((metrics["inside_cell_bbox"], metrics["inside_cell"], metrics["inside_target"],
+                          metrics["unknown_coordinates"]), (2, 1, 2, 1))
+
     def test_grid_start_blockers_explain_missing_prerequisites(self):
         blockers = app._grid_start_blockers(False, None, [], "", [])
         self.assertIn(
@@ -75,6 +134,8 @@ class GridQueueScaleTests(unittest.TestCase):
             with (
                 patch.object(app, "ROOT", Path(project_dir).resolve()),
                 patch.object(app, "SCANNER", FakeScanner()),
+                patch.object(app, "_running_gosom_pid", return_value=None),
+                patch.object(AutoPerformanceManager, "allow_next_cell", return_value=True),
                 patch(
                     "app.subprocess.Popen",
                     side_effect=OSError("simulated executable start failure"),
@@ -175,14 +236,20 @@ class GridQueueScaleTests(unittest.TestCase):
                 "cell_size_m": 500,
                 "queries": ["Cafe"],
                 "idle_timeout_seconds": 300,
+                "research_turn_after": 0,
             }
             with (
+                app.RESEARCH_WORKER_LOCK,
                 patch("app.subprocess.Popen", return_value=FakeProcess()) as popen,
+                patch.object(app, "ROOT", Path(run_dir)),
                 patch.object(app, "_save_checkpoint"),
                 patch.object(app, "_tracked_processes"),
                 patch.object(app, "_update_resources"),
+                patch.object(app, "_running_gosom_pid", return_value=None),
+                patch.object(AutoPerformanceManager, "allow_next_cell", return_value=True),
             ):
                 app._launch_next_cell(scan)
+                app._release_source(scan)
 
         command = popen.call_args.args[0]
         self.assertEqual(command[command.index("-exit-on-inactivity") + 1], "300s")
@@ -882,6 +949,8 @@ class GridQueueScaleTests(unittest.TestCase):
             with (
                 patch.object(app, "ROOT", Path(project_dir).resolve()),
                 patch.object(app, "SCANNER", FakeScanner()),
+                patch.object(app, "_running_gosom_pid", return_value=None),
+                patch.object(AutoPerformanceManager, "allow_next_cell", return_value=True),
                 patch("app.subprocess.Popen", return_value=FakeProcess()),
             ):
                 scan = app.start_grid_scan(
@@ -922,11 +991,14 @@ class GridQueueScaleTests(unittest.TestCase):
                     process_identity=None,
                 )
                 app._save_checkpoint(scan)
+                app._release_source(scan)
+                app._release_job(scan)
 
                 resumed = app._load_grid_checkpoint(checkpoint_path)
                 self.assertEqual(resumed["cell_count"], 10000)
                 self.assertEqual(resumed["queue"].counts(), {"pending": 10000})
                 self.assertTrue(resumed["maximum_coverage"])
+                app._release_job(resumed)
 
     def test_resume_forces_unlimited_maximum_coverage(self):
         layout, bounds = grid_for_size(1, 1)
@@ -934,6 +1006,8 @@ class GridQueueScaleTests(unittest.TestCase):
             with (
                 patch.object(app, "ROOT", Path(project_dir).resolve()),
                 patch.object(app, "SCANNER", FakeScanner()),
+                patch.object(app, "_running_gosom_pid", return_value=None),
+                patch.object(AutoPerformanceManager, "allow_next_cell", return_value=True),
                 patch("app.subprocess.Popen", return_value=FakeProcess()),
             ):
                 scan = app.start_grid_scan(
@@ -961,10 +1035,13 @@ class GridQueueScaleTests(unittest.TestCase):
                     process_identity=None,
                 )
                 app._save_checkpoint(scan)
+                app._release_source(scan)
+                app._release_job(scan)
 
                 resumed = app._load_grid_checkpoint(
                     Path(scan["run_dir"]) / "checkpoint.json"
                 )
+                app._release_job(resumed)
 
         self.assertTrue(resumed["maximum_coverage"])
         self.assertIsNone(resumed["target"])

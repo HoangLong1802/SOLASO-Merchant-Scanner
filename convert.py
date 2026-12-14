@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 from openpyxl import load_workbook
 
 from enrichment_queue import _normalize_phone
+from excel_format import format_export_workbook
 
 
 HEADERS = (
@@ -169,6 +170,7 @@ def convert():
             verification.cell(1, column, ZALO_STATUS_HEADER)
             verification.cell(row_number, column, status)
 
+    format_export_workbook(workbook)
     workbook.save(output_path)
     print(f"Created {output_path.name} with {len(records)} data rows.")
 

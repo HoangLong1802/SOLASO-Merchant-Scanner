@@ -1,0 +1,18 @@
+{
+  "files.exclude": {
+    "**/__pycache__": true,
+    "**/.pytest_cache": true,
+    ".venv": true
+  },
+  "search.exclude": {
+    "**/__pycache__/**": true,
+    ".venv/**": true,
+    "dist/**": true,
+    "archive/**": true,
+    "backups/**": true,
+    "logs/**": true,
+    "runtime/**": true,
+    "data/migration/**": true
+  },
+  "python.terminal.useEnvFile": true
+}

@@ -9,18 +9,21 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+from uuid import uuid4
 import threading
 import time
 import unicodedata
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import folium
+from concurrent.futures import ThreadPoolExecutor
+from adaptive_grid import (SCAN_MODES, SMART, can_subdivide, plan as adaptive_plan,
+                           subdivide, subdivision_reason)
 import psutil
 import streamlit as st
 from openpyxl import load_workbook
-from openpyxl.styles import Font, PatternFill
 from folium.plugins import Draw, MarkerCluster
 from streamlit_folium import st_folium
 
@@ -28,10 +31,15 @@ from convert import (
     HEADERS, SOURCE_FIELDS, ZALO_STATUS_HEADER, export_phone_and_zalo, read_csv, write_phone_and_zalo,
 )
 from enrichment_queue import EnrichmentQueue, _normalize_phone
+from excel_format import format_export_workbook
+from recovery import RecoverySession, atomic_bytes, raw_rows, verified_excel
+from recovery_ui import render_recovery
+from src.community.community_leads_ui import queue_panel
+from scripts.maintenance.project_paths import ProjectPaths
+from src.ui.data_manager import render_data_manager
 from grid_scan import (
     AutoPerformanceManager,
     GridQueue,
-    bounds_from_feature,
     cell_failure_reason,
     cell_search_view,
     make_grid,
@@ -40,20 +48,31 @@ from grid_scan import (
 )
 from osm_discovery_test import ATTRIBUTION as OSM_ATTRIBUTION, cell_snapshot
 from local_osm import DEFAULT_INDEX as LOCAL_OSM_INDEX, query as query_local_osm
+from location_geometry import covers, polygon, polygon_grid, square_km
+from location_selector import render_location_selector, set_target
+from map_viewport import map_point, viewport_map
+from scan_resources import (MIN_PARALLEL_ROWS, MODES as PERFORMANCE_MODES, SourceLease, calibrated_workers, eligible_indices,
+                            hardware, local_worker_count, passive_health, reserve_bytes, snapshot,
+                            workload_pressure)
+from merchant_store import MerchantStore
+from merchant_database_ui import render_local_database
 from merchant_research import WORKER_LOCK as RESEARCH_WORKER_LOCK
 from merchant_research_ui import render_deep_search
 from scan_history import ScanHistory
 
 
-ROOT = Path(__file__).resolve().parent
-SCANNER = ROOT / "google-maps-scraper.exe"
-TEMPLATE = ROOT / "template.xlsx"
-CSV_SOURCE = ROOT / "results.csv"
+PATHS = ProjectPaths()
+ROOT = PATHS.root
+SCANNER = PATHS.configured_file("gosom", "google-maps-scraper.exe")
+TEMPLATE = PATHS.configured_file("template", "template.xlsx")
+CSV_SOURCE = PATHS.configured_file("discovery_input", "results.csv")
 OUTPUT = ROOT / "Merchant_Leads_Grid.xlsx"
-ENRICHMENT_DB = ROOT / "enrichment.sqlite3"
+ENRICHMENT_DB = (PATHS.resolve_database("enrichment") if PATHS.configuration()
+                 else ROOT / "enrichment.sqlite3")
 SCAN_TIMEOUT_SECONDS = 15 * 60
 IDLE_TIMEOUT_SECONDS = 5 * 60
 MAX_MAP_CELLS = 200
+FIXED_GRID = "Fixed Grid (nâng cao)"
 MAX_MAP_MERCHANT_MARKERS = 500
 FULL_APP_REFRESH_SECONDS = 30
 EXPORT_SOURCE_FIELDS = {
@@ -307,7 +326,8 @@ def _record_identifiers(record):
 def _record_coordinates(record):
     latitude = _number(record, "latitude", float)
     longitude = _number(record, "longitude", float)
-    if latitude is None or longitude is None:
+    if (latitude is None or longitude is None or not (-90 <= latitude <= 90 and -180 <= longitude <= 180)
+            or (latitude, longitude) == (0, 0)):
         return None
     return latitude, longitude
 
@@ -396,6 +416,7 @@ def filter_records(
     exclude_closed=True,
     target: int | None = 1000,
     region_bounds=None,
+    region_shape=None,
 ):
     category_keys = {
         normalize_category(item) for item in categories if normalize(item)
@@ -432,7 +453,7 @@ def filter_records(
                 continue
             if not point_in_bounds(
                 coordinates[0], coordinates[1], region_bounds
-            ):
+            ) or (region_shape is not None and not covers(region_shape, *coordinates)):
                 spatial_excluded += 1
                 exclude(record, "Ngoài vùng mục tiêu")
                 continue
@@ -706,10 +727,6 @@ def build_workbook(records, source, scan_date):
         ZALO_STATUS_HEADER,
     )
     verification.append(verification_headers)
-    for cell in verification[1]:
-        cell.font = Font(bold=True, color="FFFFFF")
-        cell.fill = PatternFill("solid", fgColor="1F4E78")
-
     for row_number, record in enumerate(records, start=2):
         if row_number > template_max_row:
             for column in range(1, len(HEADERS) + 1):
@@ -757,14 +774,7 @@ def build_workbook(records, source, scan_date):
             )
             cell.number_format = "@"
 
-    for column in verification.columns:
-        letter = column[0].column_letter
-        verification.column_dimensions[letter].width = min(
-            max(max(len(str(cell.value or "")) for cell in column) + 2, 14), 55
-        )
-    verification.freeze_panes = "A2"
-    verification.auto_filter.ref = verification.dimensions
-
+    format_export_workbook(workbook)
     output = io.BytesIO()
     workbook.save(output)
     return output.getvalue()
@@ -793,21 +803,11 @@ def _read_partial_scan_csv(path):
                 "CSV thiếu các cột cần ánh xạ: " + ", ".join(sorted(missing_fields))
             )
 
-        rows = []
-        while True:
-            try:
-                row = next(reader)
-            except StopIteration:
-                break
-            except csv.Error:
-                break
-            if None in row or any(value is None for value in row.values()):
-                break
-            rows.append(row)
+    rows = [row for _, _, _, row, _ in raw_rows(path) if row is not None]
     return rows, fieldnames
 
 
-def _read_completed_scan_csv(path):
+def _read_completed_scan_csv(path, *, capture_rows=False):
     with Path(path).open("r", encoding="utf-8-sig", newline="") as csv_file:
         reader = csv.DictReader(csv_file, strict=True)
         fieldnames = reader.fieldnames or []
@@ -818,12 +818,15 @@ def _read_completed_scan_csv(path):
             raise ValueError(
                 "CSV hoàn tất thiếu cột: " + ", ".join(sorted(missing_fields))
             )
+        rows = []
         for line_number, row in enumerate(reader, start=2):
             if None in row or any(value is None for value in row.values()):
                 raise ValueError(
                     f"CSV hoàn tất bị thiếu dữ liệu tại dòng {line_number}."
                 )
-    return fieldnames
+            if capture_rows:
+                rows.append(row)
+    return (rows, fieldnames) if capture_rows else fieldnames
 
 
 def _rebuild_scan_records(scan):
@@ -836,6 +839,7 @@ def _rebuild_scan_records(scan):
 def _refresh_valid_count(scan):
     records = scan["records"]
     bounds = scan["region_bounds"]
+    region_shape = scan.get("region_shape")
     if (scan.get("indexed_records") is not records
             or scan.get("indexed_region") != bounds
             or scan["indexed_count"] > len(records)):
@@ -849,6 +853,8 @@ def _refresh_valid_count(scan):
     for record in records[scan["indexed_count"]:]:
         coordinates = _record_coordinates(record)
         if bounds is not None and (coordinates is None or not point_in_bounds(*coordinates, bounds)):
+            continue
+        if region_shape is not None and not covers(region_shape, *coordinates):
             continue
         scan["in_region_count"] += 1
         if layout and coordinates:
@@ -887,6 +893,51 @@ def _persist_scan_records(scan):
     scan["collected_path"] = str(path)
 
 
+def _master_store():
+    paths = ProjectPaths(ROOT)
+    if paths.configuration():
+        return MerchantStore(paths.resolve_database("merchants"),
+                             export_dir=paths.directory("exports") / "master")
+    return MerchantStore(ROOT / "data" / "merchants.db")
+
+
+def _scan_history_path():
+    paths = ProjectPaths(ROOT)
+    return paths.resolve_database("history") if paths.configuration() else ROOT / "scan_history.sqlite3"
+
+
+def _persist_master_batch(scan, batch, rows, start=0):
+    store = scan.get("merchant_store")
+    if store is None or start >= len(rows):
+        return
+    run_id = Path(scan["run_dir"]).name
+    try:
+        resource = scan.get("latest_resources") or snapshot(ROOT)
+        prep_started = time.perf_counter()
+        workers = local_worker_count(scan.get("performance_mode", "Automatic"), resource, len(rows) - start,
+                                     scan.get("calibrated_workers", 1), scan.get("last_write_seconds", 0))
+        selected = eligible_indices(rows[start:], scan["region_bounds"], scan.get("region_shape"),
+                                    workers, offset=start)
+        scan["local_workers"] = workers
+        scan["prep_seconds"] = time.perf_counter() - prep_started
+        cached_at = scan.get("master_cached_batches", {}).get(batch)
+        write_started = time.perf_counter()
+        store.ingest(rows[start:], source="Gosom (cache)" if cached_at else "Gosom",
+                     batch=f"{run_id}:{batch}", scan_id=run_id,
+                     indexed=((index, rows[index]) for index in selected), observed_at=cached_at)
+        scan["last_write_seconds"] = time.perf_counter() - write_started
+        scan["written_rows"] = scan.get("written_rows", 0) + len(selected)
+        scan["write_seconds"] = scan.get("write_seconds", 0.0) + scan["last_write_seconds"]
+    except (OSError, sqlite3.Error) as exc:
+        scan.setdefault("master_pending", set()).add(batch)
+        scan["master_error"] = str(exc)
+    else:
+        pending = scan.setdefault("master_pending", set())
+        pending.discard(batch)
+        if not pending:
+            scan.pop("master_error", None)
+
+
 def _save_checkpoint(scan):
     run_dir = scan.get("run_dir")
     if not run_dir:
@@ -923,6 +974,8 @@ def _save_checkpoint(scan):
         ),
         "filters": scan["filters"],
         "region_bounds": scan["region_bounds"],
+        "region_geometry": scan.get("region_geometry"),
+        "location": scan.get("location"),
         "raw_fieldnames": scan["raw_fieldnames"],
         "raw_count": scan["raw_count"],
         "valid_count": scan.get("valid_count", 0),
@@ -941,110 +994,33 @@ def _save_checkpoint(scan):
         "new_merchant_ids": sorted(scan.get("new_merchant_ids", ())),
         "priority_cells": scan.get("priority_cells", []),
         "reused_query_count": scan.get("reused_query_count", 0),
+        "last_cell_discovery": scan.get("last_cell_discovery", {}),
+        "recovery_only_cells": scan.get("recovery_only_cells", []),
+        "recovery_error": scan.get("recovery_error", ""),
         "started": scan["started"],
+        "ended": scan.get("ended"),
         "active_cell_id": scan.get("active_cell_id", ""),
         "process_identity": process_identity,
+        "recovery_identities": [identity for _, identity in scan.get("recovery_workers", {}).values()],
         "run_config": scan["run_config"],
         "resource_manager": scan.get("resource_manager", {}),
+        "control_request": scan.get("control_request"),
+        "written_rows": scan.get("written_rows", 0),
+        "write_seconds": scan.get("write_seconds", 0.0),
+        "checkpoint_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
     path = Path(run_dir) / "checkpoint.json"
     temporary_path = path.with_suffix(".json.tmp")
     try:
-        temporary_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        with temporary_path.open("w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(temporary_path, path)
+        scan["last_checkpoint_at"] = payload["checkpoint_at"]
     finally:
         if temporary_path.exists():
             temporary_path.unlink()
-
-
-def _terminate_checkpoint_process(identity):
-    pid = identity.get("pid")
-    saved_create_time = identity.get("create_time")
-    if not pid:
-        return False
-    if saved_create_time is None:
-        detail = identity.get("identity_error", "không có thời điểm tạo")
-        raise RuntimeError(
-            f"Checkpoint thiếu định danh tiến trình ({detail}); không resume an toàn."
-        )
-    identities = [
-        {
-            "pid": pid,
-            "create_time": saved_create_time,
-            "executable": identity.get("executable"),
-        },
-        *identity.get("process_tree", []),
-    ]
-    processes = []
-    seen = set()
-    root_process = None
-    for process_identity in identities:
-        process_pid = process_identity.get("pid")
-        process_create_time = process_identity.get("create_time")
-        if not process_pid or process_create_time is None:
-            continue
-        try:
-            process = psutil.Process(int(process_pid))
-            if abs(process.create_time() - float(process_create_time)) > 1:
-                continue
-            executable = Path(process.exe()).resolve()
-        except psutil.NoSuchProcess:
-            continue
-        except (OSError, psutil.AccessDenied) as exc:
-            raise RuntimeError(
-                f"Không thể xác minh scraper cũ trước khi resume: {exc}"
-            ) from exc
-        expected_executable = process_identity.get("executable")
-        if expected_executable and executable != Path(expected_executable).resolve():
-            continue
-        if int(process_pid) == int(pid) and executable != SCANNER.resolve():
-            continue
-        process_key = (process.pid, process_create_time)
-        if process_key not in seen:
-            processes.append(process)
-            seen.add(process_key)
-        if int(process_pid) == int(pid):
-            root_process = process
-    if root_process:
-        try:
-            for child in root_process.children(recursive=True):
-                try:
-                    child_create_time = child.create_time()
-                except psutil.NoSuchProcess:
-                    continue
-                process_key = (child.pid, child_create_time)
-                if process_key not in seen:
-                    processes.append(child)
-                    seen.add(process_key)
-        except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
-            raise RuntimeError(f"Không thể kiểm tra cây scraper cũ: {exc}") from exc
-    if not processes:
-        return False
-
-    waiting = []
-    for process in reversed(processes):
-        try:
-            process.terminate()
-            waiting.append(process)
-        except psutil.NoSuchProcess:
-            continue
-        except psutil.AccessDenied as exc:
-            raise RuntimeError(f"Không thể dừng scraper cũ trước khi resume: {exc}") from exc
-    _, alive = psutil.wait_procs(waiting, timeout=4)
-    for process in alive:
-        try:
-            process.kill()
-        except psutil.NoSuchProcess:
-            continue
-        except psutil.AccessDenied as exc:
-            raise RuntimeError(f"Không thể kết thúc scraper cũ trước khi resume: {exc}") from exc
-    _, still_alive = psutil.wait_procs(alive, timeout=4)
-    if still_alive:
-        raise RuntimeError("Scraper cũ vẫn chạy; không thể resume an toàn.")
-    return True
 
 
 def _recover_finished_checkpoint_cell(queue, run_dir, cell_id):
@@ -1096,11 +1072,11 @@ def _recover_finished_checkpoint_cell(queue, run_dir, cell_id):
 
 def _find_resumable_checkpoint():
     paths = sorted(
-        ROOT.glob("merchant_grid_*/checkpoint.json"),
+        ProjectPaths(ROOT).session_checkpoints(),
         key=lambda path: path.stat().st_mtime,
         reverse=True,
     )
-    resumable_statuses = {"running", "stopped", "timeout", "interrupted"}
+    resumable_statuses = {"running", "paused", "stopped", "timeout", "interrupted"}
     for path in paths:
         payload = json.loads(path.read_text(encoding="utf-8"))
         status = payload.get("status")
@@ -1128,31 +1104,35 @@ def _find_resumable_checkpoint():
 
 
 def _load_grid_checkpoint(path):
-    running_pid = _running_gosom_pid()
-    if running_pid is not None:
-        raise RuntimeError(f"Không thể tiếp tục checkpoint khi Gosom đang chạy (PID {running_pid}).")
+    path = Path(path).resolve()
+    if not ProjectPaths(ROOT).valid_session(path.parent) or path.name != "checkpoint.json":
+        raise ValueError("Checkpoint nằm ngoài thư mục lượt quét.")
+    try:
+        lease = SourceLease(path.parent / "scheduler.lock")
+    except OSError as exc:
+        raise RuntimeError("Lượt quét này đã được một phiên khác nắm giữ.") from exc
+    try:
+        scan = _load_owned_grid_checkpoint(path)
+    except BaseException:
+        lease.close()
+        raise
+    scan["job_lease"] = lease
+    return scan
+
+
+def _load_owned_grid_checkpoint(path):
     path = Path(path).resolve()
     payload = json.loads(path.read_text(encoding="utf-8"))
     run_dir = Path(payload.get("run_dir", "")).resolve()
     version = payload.get("version")
     if (
         version not in {1, 2}
-        or run_dir.parent != ROOT
-        or not run_dir.name.startswith("merchant_grid_")
+        or not ProjectPaths(ROOT).valid_session(run_dir)
         or path != run_dir / "checkpoint.json"
     ):
         raise ValueError("Checkpoint không hợp lệ hoặc nằm ngoài thư mục dự án.")
     if payload.get("status") == "blocked":
         raise ValueError("Lượt bị chặn bởi nguồn không thể tự động resume.")
-    scraper_was_running = False
-    if payload.get("status") == "running":
-        process_identity = payload.get("process_identity") or {}
-        if payload.get("active_cell_id") and not process_identity.get("pid"):
-            raise RuntimeError(
-                "Checkpoint có cell đang chạy nhưng thiếu PID; không resume an toàn."
-            )
-        scraper_was_running = _terminate_checkpoint_process(process_identity)
-
     queue = GridQueue(run_dir)
     if version == 1:
         cells = payload.get("cells")
@@ -1162,11 +1142,10 @@ def _load_grid_checkpoint(path):
             queue.initialize(cells)
     elif not queue.path.is_file():
         raise ValueError("Checkpoint thiếu hàng đợi cell trên ổ đĩa.")
-    if not scraper_was_running:
-        _recover_finished_checkpoint_cell(
-            queue, run_dir, payload.get("active_cell_id", "")
-        )
-    queue.retry_incomplete()
+    workers = _gosom_workers(run_dir, queue, payload)
+    retry_scope = payload.get("recovery_only_cells") or []
+    if not retry_scope:
+        queue.retry_incomplete(exclude=tuple(workers))
     counts = queue.counts()
     total_cells = queue.total()
     if total_cells < 1:
@@ -1174,16 +1153,28 @@ def _load_grid_checkpoint(path):
     failed_cells = counts.get("failed", 0) + counts.get("timeout", 0)
     timeouts = counts.get("timeout", 0)
     region_bounds = tuple(payload["region_bounds"])
+    region_geometry = payload.get("region_geometry")
+    region_shape = polygon(region_geometry) if region_geometry else None
     run_config = dict(payload["run_config"])
     run_config.update(maximum_coverage=True, target=None)
     recorded_metrics = payload.get("grid_log_metrics") or {}
-    if not payload.get("active_cell_id") and _empty_grid_log_metrics().keys() <= recorded_metrics.keys():
+    if workers or run_config.get("planner") == "adaptive" or (
+        not payload.get("active_cell_id") and _empty_grid_log_metrics().keys() <= recorded_metrics.keys()
+    ):
         grid_log_metrics = _normalize_grid_log_metrics(recorded_metrics)
     else:
-        grid_log_metrics = _rebuild_grid_log_metrics(run_dir, queue, region_bounds)
+        grid_log_metrics = _rebuild_grid_log_metrics(run_dir, queue, region_bounds, region_shape=region_shape)
 
     scan = {
         "queue": queue,
+        "performance_mode": run_config.get("performance_mode", "Automatic"),
+        "calibrated_workers": calibrated_workers(ROOT),
+        "written_rows": payload.get("written_rows", 0),
+        "write_seconds": payload.get("write_seconds", 0.0),
+        "planner": run_config.get("planner", "fixed"),
+        "scan_mode": run_config.get("scan_mode", SMART),
+        "elapsed_before_resume": max(0.0, float(payload.get("elapsed_seconds") or 0)),
+        "subdivided_regions": counts.get("subdivided", 0),
         "cell_count": total_cells,
         "queries": payload["queries"],
         "cell_size_m": payload["cell_size_m"],
@@ -1198,10 +1189,15 @@ def _load_grid_checkpoint(path):
         ),
         "filters": _collection_filters(),
         "region_bounds": region_bounds,
+        "region_geometry": region_geometry,
+        "region_shape": region_shape,
+        "location": payload.get("location"),
         "grid_layout": make_grid(region_bounds, payload["cell_size_m"]),
         "new_merchant_ids": set(payload.get("new_merchant_ids", [])),
         "priority_cells": payload.get("priority_cells", []),
         "reused_query_count": payload.get("reused_query_count", 0),
+        "last_cell_discovery": payload.get("last_cell_discovery", {}),
+        "calibrated_cache_workers": calibrated_workers(ROOT, "cell_cache_calibration.json"),
         "use_scan_history": run_config.get("reuse_completed_queries", False),
         "records": [],
         "record_batches": {},
@@ -1246,7 +1242,11 @@ def _load_grid_checkpoint(path):
         "active_results_signature": None,
         "ui_refresh_pending": False,
         "last_full_render_monotonic": time.monotonic(),
+        "recovery_workers": workers,
+        "recovery_only_cells": retry_scope,
+        "recovery_error": payload.get("recovery_error", ""),
     }
+    _attach_next_gosom(scan)
 
     collected_path = run_dir / "collected.csv"
     if collected_path.is_file() and collected_path.stat().st_size:
@@ -1275,7 +1275,7 @@ def _load_grid_checkpoint(path):
     output_paths = []
     for output_path in run_dir.glob("R*.csv"):
         match = re.fullmatch(
-            r"(R\d+C\d+)(?:\.attempt(\d+))?\.csv", output_path.name
+            r"(R\d+C\d+(?:Q[1-4])*)(?:\.attempt(\d+))?\.csv", output_path.name
         )
         if match:
             output_paths.append((output_path, match))
@@ -1284,6 +1284,8 @@ def _load_grid_checkpoint(path):
     )
     for output_path, match in output_paths:
         cell_id = match.group(1)
+        if cell_id in workers or cell_id == scan["active_cell_id"]:
+            continue
         if cell_id not in valid_output_ids or not output_path.stat().st_size:
             continue
         attempt = int(match.group(2) or 1)
@@ -1310,13 +1312,22 @@ def _load_grid_checkpoint(path):
     if scan["records"]:
         _refresh_valid_count(scan)
         _persist_scan_records(scan)
+    scan["merchant_store"] = _master_store()
+    scan["merchant_store"].save_scan(scan)
+    for batch, rows in scan["record_batches"].items():
+        _persist_master_batch(scan, batch, rows)
+    if not scan.get("process") and not scan.get("master_pending") and scan["planner"] != "adaptive":
+        _recover_finished_checkpoint_cell(queue, run_dir, payload.get("active_cell_id", ""))
+    if scan.get("master_pending"):
+        scan["status"] = "interrupted"
+        scan["error"] = f"SQLite chưa khôi phục xong: {scan['master_error']}"
     _save_checkpoint(scan)
     return scan
 
 
-def _collect_cell_results(scan, cell, allow_partial=False, persist=True):
+def _collect_cell_results(scan, cell, allow_partial=False, persist=True, *, prepared=None):
     reader = _read_partial_scan_csv if allow_partial else _read_scan_csv
-    rows, fieldnames = reader(Path(scan["active_output_path"]))
+    rows, fieldnames = prepared if prepared is not None else reader(Path(scan["active_output_path"]))
     fieldnames_changed = bool(fieldnames and not scan["raw_fieldnames"])
     if fieldnames and not scan["raw_fieldnames"]:
         scan["raw_fieldnames"] = fieldnames
@@ -1342,6 +1353,10 @@ def _collect_cell_results(scan, cell, allow_partial=False, persist=True):
         batches = scan.setdefault("record_batches", {})
         previous = batches.get(batch_key)
         changed = tagged_rows != previous
+        if changed or batch_key in scan.get("master_pending", ()):
+            start = len(previous) if (previous and tagged_rows[:len(previous)] == previous
+                                      and batch_key not in scan.get("master_pending", ())) else 0
+            _persist_master_batch(scan, batch_key, tagged_rows, start=start)
         if changed:
             if previous is None or (
                 next(reversed(batches)) == batch_key and tagged_rows[:len(previous)] == previous
@@ -1458,7 +1473,7 @@ def _normalize_grid_log_metrics(metrics):
     }
 
 
-def _grid_log_line_metrics(line, bounds, region_bounds=None):
+def _grid_log_line_metrics(line, bounds, region_bounds=None, *, region_shape=None):
     try:
         entry = json.loads(line)
     except json.JSONDecodeError:
@@ -1486,16 +1501,17 @@ def _grid_log_line_metrics(line, bounds, region_bounds=None):
         region_metric = (
             "target_region_kept"
             if point_in_bounds(latitude, longitude, region_bounds)
+            and (region_shape is None or covers(region_shape, latitude, longitude))
             else "target_region_excluded"
         )
         metrics[region_metric] = 1
     return metrics
 
 
-def _parse_grid_log_metrics(log_text, bounds, region_bounds=None):
+def _parse_grid_log_metrics(log_text, bounds, region_bounds=None, *, region_shape=None):
     metrics = _empty_grid_log_metrics()
     for line in log_text.splitlines():
-        line_metrics = _grid_log_line_metrics(line, bounds, region_bounds)
+        line_metrics = _grid_log_line_metrics(line, bounds, region_bounds, region_shape=region_shape)
         if line_metrics:
             for name in metrics:
                 metrics[name] += line_metrics[name]
@@ -1519,8 +1535,13 @@ def _consume_grid_log_chunk(
     )
     scan["active_grid_log_metrics"] = metrics
     for line in lines:
+        match = re.search(r'"message"\s*:\s*"(\d+) places? found"', line)
+        if match:
+            scan["active_max_places"] = max(scan.get("active_max_places", 0), int(match[1]))
+        if re.search(r'"numOfJobsFailed"\s*:\s*([1-9]\d*)', line):
+            scan["active_source_job_failed"] = True
         line_metrics = _grid_log_line_metrics(
-            line.strip(), bounds, region_bounds
+            line.strip(), bounds, region_bounds, region_shape=scan.get("region_shape")
         )
         if line_metrics:
             for name in metrics:
@@ -1533,7 +1554,7 @@ def _grid_cell_log_path(run_dir, cell_id, attempt):
 
 
 def _rebuild_grid_log_metrics(
-    run_dir, queue, region_bounds=None, exclude_attempt=None
+    run_dir, queue, region_bounds=None, exclude_attempt=None, *, region_shape=None
 ):
     totals = _empty_grid_log_metrics()
     for offset in range(0, queue.total(), 100):
@@ -1550,7 +1571,7 @@ def _rebuild_grid_log_metrics(
                     continue
                 log_text = log_path.read_text(encoding="utf-8", errors="replace")
                 metrics = _parse_grid_log_metrics(
-                    log_text, cell["bounds"], region_bounds
+                    log_text, cell["bounds"], region_bounds, region_shape=region_shape
                 )
                 for name in totals:
                     totals[name] += metrics[name]
@@ -1579,6 +1600,7 @@ def _upgrade_scan_grid_log_metrics(scan):
         scan["queue"],
         scan["region_bounds"],
         exclude_attempt=exclude_attempt,
+        region_shape=scan.get("region_shape"),
     )
     if not active_cell:
         return
@@ -1591,7 +1613,7 @@ def _upgrade_scan_grid_log_metrics(scan):
         with Path(active_log_path).open("rb") as log_file:
             prefix = log_file.read(offset).decode("utf-8", errors="replace")
         prefix_metrics = _parse_grid_log_metrics(
-            prefix, active_cell["bounds"], scan["region_bounds"]
+            prefix, active_cell["bounds"], scan["region_bounds"], region_shape=scan.get("region_shape")
         )
         for name in ("target_region_kept", "target_region_excluded"):
             active_metrics[name] = prefix_metrics[name]
@@ -1691,8 +1713,15 @@ def _tracked_processes(scan):
     process = scan.get("process")
     if process is None:
         return list(tracked.values())
+    identity = scan.get("process_identity") or {}
     try:
-        current = _process_tree(process.pid)
+        root = psutil.Process(process.pid)
+        valid_root = (identity.get("create_time") is not None
+                      and abs(root.create_time() - identity["create_time"]) <= 0.001
+                      and Path(root.exe()).resolve() == SCANNER.resolve())
+        current = _process_tree(process.pid) if valid_root else []
+    except (psutil.NoSuchProcess, OSError):
+        current = []
     except psutil.AccessDenied as exc:
         _record_cleanup_error(scan, exc)
         current = []
@@ -1753,7 +1782,14 @@ def _terminate_scan(scan):
     if process is None:
         return
     _update_resources(scan)
-    processes = _tracked_processes(scan)
+    _tracked_processes(scan)
+    processes = []
+    for (pid, created), item in scan.get("tracked_processes", {}).items():
+        try:
+            if created is not None and abs(psutil.Process(pid).create_time() - created) <= 0.001:
+                processes.append(item)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
     waiting = []
     for item in reversed(processes):
         try:
@@ -1825,6 +1861,11 @@ def _latest_log_text(text):
     return "".join(text.splitlines(keepends=True)[-50:])[-262144:]
 
 
+def _discovery_csv_directory():
+    paths = ProjectPaths(ROOT)
+    return paths.directory("exports") / "discovery" if paths.configuration() else ROOT
+
+
 def _record_scan_log(scan, cell, log_text):
     cell["log_tail"] = log_text[-1500:]
     summary = f"{cell['id']}: {cell['status']}"
@@ -1846,9 +1887,10 @@ def _persist_grid_results(scan):
     )
     if interrupted:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        output_path = ROOT / f"grid_scan_partial_{timestamp}.csv"
+        output_path = _discovery_csv_directory() / f"grid_scan_partial_{timestamp}.csv"
     else:
-        output_path = ROOT / "grid_scan_latest.csv"
+        output_path = _discovery_csv_directory() / "grid_scan_latest.csv"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = output_path.with_suffix(output_path.suffix + ".tmp")
     try:
         with temporary_path.open("w", encoding="utf-8-sig", newline="") as csv_file:
@@ -1868,6 +1910,43 @@ def _persist_grid_results(scan):
     scan["raw_path"] = str(output_path)
 
 
+def _reconcile_cell_recovery(scan, cell, *, cached_path=None):
+    store = scan.get("merchant_store")
+    folder = scan.get("run_dir")
+    if not folder or not isinstance(store, MerchantStore):
+        return
+    output = scan.get("active_output_path")
+    batch = f"{cell['id']}:{cell.get('attempt', 0)}"
+    try:
+        ledger = RecoverySession(folder)
+        if output and Path(output).is_file():
+            ledger.reconcile(output, store, scan["region_bounds"], scan.get("region_shape"), metadata={
+                "query_batch_id": batch, "keywords": scan["queries"],
+                "target_bounds": scan["region_bounds"], "cell_bounds": cell["bounds"],
+                "search_center": cell_search_view(cell["bounds"])[0],
+                "cached_source": str(cached_path) if cached_path else None,
+                "process_status": cell["status"], "attempt": cell.get("attempt"),
+                "completed_at": datetime.now().astimezone().isoformat(),
+            })
+        if cell["status"] in {"failed", "timeout", "stopped", "blocked"}:
+            ledger.issue("scan", cell["status"], cell.get("error") or cell["status"],
+                         cell=cell["id"], path=output or "")
+        elif cell["status"] == "done":
+            ledger.mark_cell_recovered(cell["id"])
+        if not cached_path and scan.get("active_source_job_failed"):
+            ledger.issue("query", "gosom_job_failed", "Gosom báo lỗi job, CSV không chỉ ra từ khóa lỗi.",
+                         cell=cell["id"], path=output or "", query=batch)
+    except (OSError, sqlite3.Error, ValueError, csv.Error) as exc:
+        scan["recovery_error"] = str(exc)
+
+
+def _export_recovery_session(ledger, store):
+    records = list(store.session_records(ledger.folder.name))
+    data = build_workbook(records, ledger.folder.name, None)
+    verified_excel(ledger.folder / "verified_merchants.xlsx", data, len(records))
+    ledger.record_export(len(records))
+
+
 def _finish_grid_scan(scan, status, error=""):
     scan["status"] = status
     scan["error"] = error
@@ -1880,11 +1959,47 @@ def _finish_grid_scan(scan, status, error=""):
         _persist_grid_results(scan)
     except OSError as exc:
         scan["error"] = f"{scan['error']} Không lưu được CSV thô: {exc}".strip()
+    if store := scan.get("merchant_store"):
+        for batch in list(scan.get("master_pending", ())):
+            _persist_master_batch(scan, batch, scan["record_batches"].get(batch, ()))
+        try:
+            if scan.get("master_error"):
+                scan["error"] = f"{scan['error']} Merchant SQLite: {scan['master_error']}".strip()
+            store.save_scan(scan)
+            if status == "complete":
+                store.export(ENRICHMENT_DB)
+        except (OSError, sqlite3.Error) as exc:
+            scan["error"] = f"{scan['error']} Merchant SQLite/CSV: {exc}".strip()
+            if status == "complete":
+                scan["master_export_error"] = str(exc)
     run_dir = scan.get("run_dir")
     if run_dir and Path(run_dir).exists():
         counts = scan["queue"].counts()
         scan["pending_cells"] = counts.get("pending", 0)
-        _save_checkpoint(scan)
+        if isinstance(scan.get("merchant_store"), MerchantStore):
+            try:
+                ledger = RecoverySession(run_dir)
+                if scan.get("recovery_error"):
+                    ledger.issue("database", "reconciliation_error", scan["recovery_error"])
+                if scan.get("master_export_error"):
+                    ledger.issue("export", "master_export", scan["master_export_error"],
+                                 path=str(scan["merchant_store"].path.parent))
+                if status == "complete":
+                    try:
+                        _export_recovery_session(ledger, scan["merchant_store"])
+                    except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
+                        ledger.issue("export", type(exc).__name__, str(exc),
+                                     path=str(Path(run_dir) / "verified_merchants.xlsx"))
+                ledger.snapshots(scan["queue"], status, context={
+                    key: scan.get(key) for key in ("started", "ended", "location", "region_bounds", "queries", "error")
+                })
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                scan["recovery_error"] = str(exc)
+                scan["error"] = f"{scan['error']} Lỗi đối soát: {exc}".strip()
+        try:
+            _save_checkpoint(scan)
+        finally:
+            _release_job(scan)
         scan["diagnostics_dir"] = run_dir
 
 
@@ -1896,6 +2011,8 @@ def _merchant_history_keys(record):
 def _run_elapsed(scan):
     if scan.get("elapsed_seconds") is not None:
         return scan["elapsed_seconds"]
+    if "elapsed_before_resume" in scan:
+        return scan["elapsed_before_resume"] + max(time.monotonic() - scan["started_monotonic"], 0)
     try:
         return max((datetime.now().astimezone() - datetime.fromisoformat(scan["started"])).total_seconds(), 0)
     except (KeyError, TypeError, ValueError):
@@ -1916,7 +2033,14 @@ def _track_discovery_outcome(scan, cell):
         cell.pop("failure_reason", None)
     if cell["status"] not in {"done", "failed", "timeout"}:
         return False
-    return track_cell_failure(scan.setdefault("failure_streak", {}), reason)
+    state = scan.setdefault("failure_streak", {})
+    opened = track_cell_failure(state, reason)
+    if scan.get("planner") == "adaptive":
+        state["consecutive"] = state.get("consecutive", 0) + 1 if reason else 0
+        if not opened and state["consecutive"] >= 3:
+            state.update(count=state["consecutive"], reason="nhiều lỗi nguồn liên tiếp")
+            return True
+    return opened
 
 
 def _continue_after_cell(scan, circuit_open):
@@ -1930,10 +2054,41 @@ def _continue_after_cell(scan, circuit_open):
         _launch_next_cell(scan)
 
 
+def _release_source(scan):
+    if lease := scan.pop("source_lease", None):
+        lease.close()
+
+
+def _release_job(scan):
+    if lease := scan.pop("job_lease", None):
+        lease.close()
+
+
+def _request_grid_control(scan, request):
+    scan["control_request"] = request
+    _save_checkpoint(scan)
+
+
+def _storage_ready(scan, cell):
+    batch = f"{cell['id']}:{cell['attempt']}"
+    if batch not in scan.get("master_pending", ()):
+        return True
+    _persist_master_batch(scan, batch, scan["record_batches"].get(batch, ()))
+    if batch not in scan.get("master_pending", ()):
+        return True
+    cell.update(status="stopped", error=f"SQLite chưa ghi được kết quả: {scan['master_error']}")
+    scan["queue"].save(cell)
+    _reconcile_cell_recovery(scan, cell)
+    scan.update(process=None, process_identity=None, active_cell_id="")
+    _finish_grid_scan(scan, "interrupted", cell["error"])
+    return False
+
+
 def _remember_cell(scan, cell, history, completed=None, cached=False):
     rows = scan["record_batches"].get(f"{cell['id']}:{cell['attempt']}", ())
-    leads, _ = filter_records(rows, [], [], [], target=None, region_bounds=scan["region_bounds"])
-    if completed or cached:
+    leads, _ = filter_records(rows, [], [], [], target=None, region_bounds=scan["region_bounds"],
+                              region_shape=scan.get("region_shape"))
+    if (completed or cached) and scan.get("planner") != "adaptive":
         layout = scan["grid_layout"]
         density = Counter(layout.cell_id_at(*_record_coordinates(row)) for row in leads)
         scan["priority_cells"] = [cell_id for cell_id, _ in density.most_common()]
@@ -1950,7 +2105,9 @@ def _remember_cell(scan, cell, history, completed=None, cached=False):
 def _save_cell_discovery_metrics(scan, cell):
     accepted = getattr(scan.get("merchant_index"), "accepted", set())
     counts = dict.fromkeys(("raw", "inside_cell", "outside_cell", "outside_target",
-                            "unknown_coordinates", "duplicates", "unique_retained", "unique_new"), 0)
+                            "inside_cell_bbox", "inside_target", "unknown_coordinates", "duplicates",
+                            "unique_retained", "unique_new"), 0)
+    cell_shape = polygon(cell["geometry"]) if cell.get("geometry") else None
     new_ids = scan.get("new_merchant_ids", set())
     batches = scan.get("record_batches", {})
     for attempt in range(1, int(cell.get("attempt", 0)) + 1):
@@ -1961,28 +2118,46 @@ def _save_cell_discovery_metrics(scan, cell):
             if point is None:
                 counts["unknown_coordinates"] += 1
                 continue
-            counts["inside_cell" if point_in_bounds(*point, cell["bounds"]) else "outside_cell"] += 1
-            if not point_in_bounds(*point, scan["region_bounds"]):
+            within_bbox = point_in_bounds(*point, cell["bounds"])
+            counts["inside_cell_bbox"] += within_bbox
+            inside = within_bbox and (cell_shape is None or covers(cell_shape, *point))
+            counts["inside_cell" if inside else "outside_cell"] += 1
+            region_shape = scan.get("region_shape")
+            if not point_in_bounds(*point, scan["region_bounds"]) or (
+                region_shape is not None and not covers(region_shape, *point)
+            ):
                 counts["outside_target"] += 1
-            elif id(record) not in accepted:
-                counts["duplicates"] += 1
             else:
-                counts["unique_retained"] += 1
-                counts["unique_new"] += bool(new_ids.intersection(_merchant_history_keys(record)))
+                counts["inside_target"] += 1
+                if id(record) not in accepted:
+                    counts["duplicates"] += 1
+                else:
+                    counts["unique_retained"] += 1
+                    counts["unique_new"] += bool(new_ids.intersection(_merchant_history_keys(record)))
+    if counts["outside_cell"] and not counts["inside_cell"] and cell["status"] in {"done", "subdivided"}:
+        cell["coverage_status"] = "needs_review"
     cell["discovery_metrics"] = counts | {
         "source": "Gosom (cache)" if cell.get("reused_query") else "Gosom",
         "elapsed_seconds": cell.get("elapsed_seconds") or 0,
     }
+    scan["last_cell_discovery"] = {"id": cell["id"], **counts}
 
 
-def _reuse_completed_cell(scan, cell, history, signature):
+def _prepare_cached_csv(path):
+    try:
+        return _read_completed_scan_csv(path, capture_rows=True)
+    except (OSError, ValueError, csv.Error, UnicodeError):
+        return None
+
+
+def _reuse_completed_cell(scan, cell, history, signature, *, cached_path=None, prepared=None, persist=True):
     started = time.monotonic()
-    cached_path = history.completed_output(signature)
+    cached_path = cached_path or history.completed_output(signature)
     if not cached_path:
         return False
-    try:
-        _read_completed_scan_csv(cached_path)
-    except (OSError, ValueError, csv.Error, UnicodeError):
+    if prepared is None:
+        prepared = _prepare_cached_csv(cached_path)
+    if prepared is None:
         return False
     cell["attempt"] = int(cell.get("attempt", 0)) + 1
     suffix = "" if cell["attempt"] == 1 else f".attempt{cell['attempt']}"
@@ -1991,11 +2166,23 @@ def _reuse_completed_cell(scan, cell, history, signature):
     shutil.copyfile(cached_path, temporary_path)
     os.replace(temporary_path, output_path)
     scan["active_output_path"] = str(output_path)
-    _collect_cell_results(scan, cell)
+    try:
+        observed = datetime.fromtimestamp(Path(cached_path).stat().st_mtime).astimezone()
+        scan.setdefault("master_cached_batches", {})[f"{cell['id']}:{cell['attempt']}"] = (
+            observed.astimezone(timezone.utc).isoformat(timespec="microseconds")
+        )
+    except OSError:
+        pass
+    _collect_cell_results(scan, cell, persist=persist, prepared=prepared)
+    if not _storage_ready(scan, cell):
+        return True
     cell["status"] = "done"
     cell["reused_query"] = True
     cell["elapsed_seconds"] = time.monotonic() - started
-    scan["queue"].save(cell)
+    if scan.get("planner") == "adaptive":
+        cell["max_places"] = history.max_places(signature)
+    _reconcile_cell_recovery(scan, cell, cached_path=cached_path)
+    _settle_grid_cell(scan, cell)
     scan["reused_query_count"] = scan.get("reused_query_count", 0) + 1
     try:
         _remember_cell(scan, cell, history, cached=True)
@@ -2008,20 +2195,282 @@ def _reuse_completed_cell(scan, cell, history, signature):
     return True
 
 
-def _running_gosom_pid():
-    executable_name = Path(str(SCANNER)).name.casefold()
-    return next(
-        (process.pid for process in psutil.process_iter(["name"])
-         if (process.info.get("name") or "").casefold() == executable_name),
-        None,
+def _reuse_cached_cells(scan, first, history, resources):
+    slots = local_worker_count(
+        scan.get("performance_mode", "Automatic"), resources, 4 * MIN_PARALLEL_ROWS,
+        scan.get("calibrated_cache_workers", 1), scan.get("last_write_seconds", 0),
     )
+    candidates = {first["id"]: first}
+    if slots > 1:
+        candidates.update((cell["id"], cell) for cell in scan["queue"].pending_page(slots)
+                          if cell["id"] != first["id"])
+    invalid = scan.setdefault("invalid_cache_paths", set())
+    prepared_jobs = []
+    for cell in list(candidates.values())[:slots]:
+        signature = history.signature(scan, cell, SCANNER)
+        path = history.completed_output(signature)
+        if path and path not in invalid:
+            prepared_jobs.append((cell, signature, path))
+    if not prepared_jobs:
+        return False
+    scan["cache_workers_last"] = len(prepared_jobs)
+    paths = [job[2] for job in prepared_jobs]
+    ids = [job[0]["id"] for job in prepared_jobs]
+    scan["queue"].set_cache_preparing(ids, True)
+    try:
+        if len(paths) > 1:
+            with ThreadPoolExecutor(max_workers=len(paths), thread_name_prefix="cached-cell") as pool:
+                payloads = list(pool.map(_prepare_cached_csv, paths))
+        else:
+            payloads = [_prepare_cached_csv(paths[0])]
+    finally:
+        scan["queue"].set_cache_preparing(ids, False)
+    reused = False
+    for (cell, signature, path), payload in zip(prepared_jobs, payloads):
+        if scan["status"] != "running":
+            break
+        if payload is None:
+            invalid.add(path)
+        else:
+            reused |= _reuse_completed_cell(
+                scan, cell, history, signature, cached_path=path, prepared=payload, persist=False
+            )
+    if reused:
+        _persist_scan_records(scan)
+    return reused
+
+
+def _settle_grid_cell(scan, cell):
+    queue = scan["queue"]
+    if scan.get("planner") != "adaptive" or cell["status"] != "done":
+        queue.save(cell)
+        return
+    mode = scan.get("scan_mode", SMART)
+    rows = scan.get("record_batches", {}).get(f"{cell['id']}:{cell['attempt']}", ())
+    reference_count = unmatched = unique_count = 0
+    area_km2 = 0.0
+    shape = None
+    max_places = max(cell.get("max_places", 0), len(rows) // max(1, len(scan["queries"])))
+    reason = subdivision_reason(cell, mode=mode, max_places=max_places)
+    if not reason and len(rows) >= 8:
+        shape = polygon(cell["geometry"])
+        indexed = _MerchantIndex()
+        for row in rows:
+            point = _record_coordinates(row)
+            if point and point_in_bounds(*point, cell["bounds"]) and covers(shape, *point):
+                indexed.add(row)
+        unique_count = len(indexed.records)
+        area_km2 = square_km(shape)
+    if not reason and LOCAL_OSM_INDEX.is_file():
+        try:
+            result = query_local_osm(LOCAL_OSM_INDEX, cell["bounds"])
+            if result["snapshot_contains_bbox"]:
+                if shape is None:
+                    shape = polygon(cell["geometry"])
+                references = [row for row in result["merchants"]
+                              if covers(shape, row["latitude"], row["longitude"])
+                              and _osm_reference_relevant(row, scan["queries"])]
+                if len(references) >= 2:
+                    reference_count = len(references)
+                    unmatched = sum(not _verified_osm_match(row, rows) for row in references)
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+            pass
+    if not reason:
+        reason = subdivision_reason(cell, mode=mode, reference_count=reference_count, unmatched_count=unmatched,
+                                    unique_count=unique_count, area_km2=area_km2)
+    cell["osm_reference_count"] = reference_count
+    cell["osm_unmatched_count"] = unmatched
+    cell["observed_unique"] = unique_count
+    if area_km2:
+        cell["observed_density"] = round(unique_count / area_km2, 1)
+    children = subdivide(cell, mode) if reason and can_subdivide(cell, mode) else ()
+    if children:
+        cell["status"] = "subdivided"
+        cell["subdivision_reason"] = reason
+        queue.complete_with_children(cell, children)
+        scan["cell_count"] = queue.total()
+        scan["subdivided_regions"] = scan.get("subdivided_regions", 0) + 1
+        _record_scan_log(scan, cell, f"{mode}: {reason} · {len(children)} vùng con.")
+    else:
+        if reason:
+            cell["coverage_status"] = "needs_review"
+            cell["subdivision_reason"] = reason
+            _record_scan_log(scan, cell, f"{mode}: tín hiệu {reason} còn ở giới hạn chia.")
+        queue.save(cell)
+
+
+def _osm_reference_relevant(row, queries):
+    categories = {normalize(tag.rsplit("=", 1)[-1]) for tag in str(row.get("category") or "").split(";")}
+    name = f" {normalize(row.get('name'))} "
+    types = {
+        normalize_category("Quán cà phê"): {"cafe", "coffee"},
+        normalize_category("Quán ăn"): {"restaurant", "fast food", "food court"},
+        normalize_category("Nhà hàng"): {"restaurant", "food court"},
+        normalize_category("Trà sữa"): {"bubble tea"},
+    }
+    for query in queries:
+        text = normalize(query)
+        if text and (f" {text} " in name or text in categories
+                     or types.get(normalize_category(query), set()) & categories):
+            return True
+    return False
+
+
+def _gosom_processes():
+    scanner = Path(str(SCANNER)).resolve()
+    approved = {scanner, (ROOT / "google-maps-scraper.exe").resolve()}
+    for process in psutil.process_iter(["name", "exe"]):
+        if (process.info.get("name") or "").casefold() != scanner.name.casefold():
+            continue
+        path = process.info.get("exe")
+        if not path or Path(path).resolve() in approved:
+            yield process
+
+
+def _running_gosom_pid():
+    return next((process.pid for process in _gosom_processes()), None)
+
+
+def _gosom_workers(run_dir, queue, payload):
+    executable = Path(str(SCANNER)).resolve()
+    saved = payload.get("process_identity") or {}
+    persisted = {item["pid"]: item for item in payload.get("recovery_identities", []) if item.get("pid")}
+    if saved.get("pid"):
+        persisted[saved["pid"]] = saved
+    workers = {}
+    for process in _gosom_processes():
+        try:
+            created = process.create_time()
+            if Path(process.exe()).resolve() != executable:
+                continue
+            identity = persisted.get(process.pid)
+            if identity and identity.get("create_time") is not None and (
+                abs(created - float(identity["create_time"])) > 0.001
+                or Path(identity.get("executable") or executable).resolve() != executable
+            ):
+                continue
+            argv = process.cmdline()
+            source = Path(argv[argv.index("-input") + 1]).resolve()
+            output = Path(argv[argv.index("-results") + 1]).resolve()
+            match = re.fullmatch(r"(R[0-9]+C[0-9]+(?:Q[1-4])*)(?:\.attempt([0-9]+))?\.csv", output.name)
+            if source != run_dir / "queries.txt" or output.parent != run_dir or not match:
+                continue
+            cell_id = match[1]
+            if identity and identity.get("cell_id") and identity["cell_id"] != cell_id:
+                continue
+            cell = queue.get(cell_id)
+            if not cell or cell["status"] != "running" or int(cell.get("attempt", 0)) != int(match[2] or 1):
+                continue
+            if not identity or identity.get("create_time") is None:
+                command_path = run_dir / f"{cell_id}.command.json"
+                command = json.loads(command_path.read_text(encoding="utf-8"))
+                if (created + 2 < command_path.stat().st_mtime or command.get("argv") != argv
+                        or command.get("attempt") != cell.get("attempt")):
+                    continue
+            if cell_id in workers:
+                raise RuntimeError(f"Hai Gosom cùng giữ ô {cell_id}. Giữ checkpoint để xử lý an toàn.")
+            workers[cell_id] = (AdoptedGosom(process), {
+                "pid": process.pid, "create_time": created, "executable": str(executable),
+                "cell_id": cell_id, "output": str(output),
+            })
+        except psutil.AccessDenied as exc:
+            raise RuntimeError(f"Không đủ quyền xác minh Gosom PID {process.pid}. Checkpoint được giữ nguyên.") from exc
+        except (psutil.NoSuchProcess, OSError, ValueError, IndexError):
+            continue
+    return workers
+
+
+class AdoptedGosom:
+    """Popen-compatible handle to a process whose checkpoint ownership was verified."""
+
+    def __init__(self, process):
+        self.process = process
+        self.pid = process.pid
+        self.returncode = None
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            try:
+                code = self.process.wait(timeout)
+            except psutil.NoSuchProcess:
+                code = None
+            except psutil.TimeoutExpired as exc:
+                raise subprocess.TimeoutExpired(str(SCANNER), timeout) from exc
+            self.returncode = 1 if code is None else code
+        return self.returncode
+
+    def poll(self):
+        try:
+            return self.wait(0)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def kill(self):
+        try:
+            self.process.kill()
+        except psutil.NoSuchProcess:
+            pass
+
+
+def _attach_next_gosom(scan):
+    workers = scan.get("recovery_workers", {})
+    if not workers:
+        return False
+    cell_id = next(iter(workers))
+    process, identity = workers.pop(cell_id)
+    cell = scan["queue"].get(cell_id)
+    now = time.monotonic()
+    cell["started_monotonic"] = now - max(0, time.time() - identity["create_time"])
+    scan["queue"].save(cell)
+    output = Path(identity["output"])
+    scan.update(process=process, process_identity=identity, active_cell_id=cell_id,
+                active_output_path=str(output), active_log_path=str(output.with_suffix(".log")),
+                last_progress_monotonic=now, last_cpu_seconds=0.0,
+                last_log_signature=None, last_output_signature=None, active_results_signature=None,
+                active_peak_ram_bytes=0, active_system_ram_peak_bytes=cell.get("system_ram_before_bytes") or 0,
+                log_scan_offset=0, log_detection_tail="", log_text_tail="", source_block_detected=False,
+                active_grid_log_metrics=_empty_grid_log_metrics(), grid_log_line_buffer="",
+                runner_blocker=f"Đã kết nối lại Gosom PID {process.pid}.")
+    return True
+
+
+def _grid_resources(scan):
+    now = time.monotonic()
+    if "latest_resources" not in scan or now - scan.get("resources_sampled_at", -10) >= 1:
+        scan["latest_resources"] = snapshot(ROOT)
+        scan["resources_sampled_at"] = now
+    return scan["latest_resources"]
 
 
 def _launch_next_cell(scan):
     while scan["status"] == "running":
-        priority = scan.get("priority_cells")
-        cell = (scan["queue"].preferred_pending(priority) if priority
-                else scan["queue"].next_pending())
+        if _attach_next_gosom(scan):
+            _save_checkpoint(scan)
+            return True
+        request = scan.pop("control_request", None)
+        if request == "pause":
+            scan["elapsed_seconds"] = _run_elapsed(scan)
+            scan["status"] = "paused"
+            if store := scan.get("merchant_store"):
+                store.save_scan(scan)
+            try:
+                _save_checkpoint(scan)
+            finally:
+                _release_job(scan)
+            return False
+        if request == "stop":
+            _finish_grid_scan(scan, "stopped", "Dừng an toàn sau ô hiện tại.")
+            return False
+        scope = scan.get("recovery_only_cells")
+        priority = scope or scan.get("priority_cells")
+        if scope:
+            cell = scan["queue"].preferred_pending(scope, fallback=False)
+            if cell is None:
+                scan.pop("recovery_only_cells", None)
+                _finish_grid_scan(scan, "interrupted", "Đã xử lý phạm vi retry. Các ô khác vẫn được giữ nguyên.")
+                return False
+        else:
+            cell = scan["queue"].preferred_pending(priority) if priority else scan["queue"].next_pending()
         if cell is None:
             counts = scan["queue"].counts()
             if any(counts.get(status) for status in ("failed", "timeout", "stopped", "running")):
@@ -2029,11 +2478,42 @@ def _launch_next_cell(scan):
             else:
                 _finish_grid_scan(scan, "complete")
             return False
-        if scan.get("use_scan_history"):
+        resources = _grid_resources(scan)
+        mode = scan.get("performance_mode", "Automatic")
+        resource_state = scan.setdefault("resource_manager", {})
+        launch_reserve = min(resources["total_ram"] // 2, reserve_bytes(resources["total_ram"])
+                             + max(1024 ** 3, scan.get("peak_ram_bytes", 0)))
+        gate = AutoPerformanceManager.allow_next_cell
+        from inspect import Parameter, getfile, signature
+        import sys
+        parameters = signature(gate).parameters
+        if not {"reserve", "pressure"} <= parameters.keys() and not any(
+            parameter.kind == Parameter.VAR_KEYWORD for parameter in parameters.values()
+        ):
+            raise RuntimeError(
+                f"Resource manager cũ trong Streamlit PID {os.getpid()}: "
+                f"{getfile(AutoPerformanceManager)} {signature(gate)}. "
+                f"Python: {sys.executable}. Khởi động lại phiên SOLASO khi Gosom đã rảnh."
+            )
+        if not gate(
+            resources["total_ram"],
+            resources["available_ram"],
+            resource_state,
+            time.monotonic(),
+            cpu_percent=resources["cpu"],
+            reserve=launch_reserve,
+            pressure=workload_pressure(mode, resources),
+        ):
+            checked = time.monotonic()
+            if checked - scan.get("pressure_checkpoint_at", -10) >= 5:
+                scan["pressure_checkpoint_at"] = checked
+                _save_checkpoint(scan)
+            return False
+
+        if scan.get("use_scan_history") and not scope:
             try:
-                history = ScanHistory(ROOT / "scan_history.sqlite3")
-                signature = history.signature(scan, cell, SCANNER)
-                if _reuse_completed_cell(scan, cell, history, signature):
+                history = ScanHistory(_scan_history_path())
+                if _reuse_cached_cells(scan, cell, history, resources):
                     continue
             except (OSError, sqlite3.Error, csv.Error, UnicodeError, ValueError) as exc:
                 _record_scan_log(scan, cell, f"Không dùng được bộ nhớ truy vấn: {exc}")
@@ -2046,17 +2526,6 @@ def _launch_next_cell(scan):
                 _save_checkpoint(scan)
             return False
         scan.pop("runner_blocker", None)
-        memory = psutil.virtual_memory()
-        resource_state = scan.setdefault("resource_manager", {})
-        if not AutoPerformanceManager.allow_next_cell(
-            memory.total,
-            memory.available,
-            resource_state,
-            time.monotonic(),
-            cpu_percent=psutil.cpu_percent(interval=None),
-        ):
-            _save_checkpoint(scan)
-            return False
 
         cell["status"] = "running"
         cell["attempt"] = int(cell.get("attempt", 0)) + 1
@@ -2087,7 +2556,7 @@ def _launch_next_cell(scan):
             "-c",
             "1",
             "-depth",
-            str(scan["depth"]),
+            str(cell.get("search_depth", scan["depth"])),
             "-lang",
             "vi",
             "-exit-on-inactivity",
@@ -2108,7 +2577,7 @@ def _launch_next_cell(scan):
                         "target_region_bounds": scan.get("region_bounds"),
                         "search_center": center,
                         "search_zoom": zoom,
-                        "depth": scan["depth"],
+                        "depth": cell.get("search_depth", scan["depth"]),
                         "queries": scan["queries"],
                         "query_count": len(scan["queries"]),
                         "cell_id": cell["id"],
@@ -2120,6 +2589,21 @@ def _launch_next_cell(scan):
                 encoding="utf-8",
             )
             with log_path.open("w", encoding="utf-8") as log_file:
+                try:
+                    scan["source_lease"] = SourceLease(ROOT / "data" / "source_worker.lock")
+                except OSError:
+                    cell["status"] = "pending"
+                    cell["attempt"] -= 1
+                    scan["queue"].save(cell)
+                    scan["runner_blocker"] = "Phiên xử lý nguồn đang bận hoặc khóa không khả dụng."
+                    _save_checkpoint(scan)
+                    return False
+                if _running_gosom_pid() is not None:
+                    _release_source(scan)
+                    cell["status"] = "pending"
+                    cell["attempt"] -= 1
+                    scan["queue"].save(cell)
+                    return False
                 process = subprocess.Popen(
                     command,
                     cwd=ROOT,
@@ -2130,6 +2614,7 @@ def _launch_next_cell(scan):
                     ),
                 )
         except OSError as exc:
+            _release_source(scan)
             cell["status"] = "failed"
             cell["error"] = str(exc)
             cell["system_ram_after_bytes"] = psutil.virtual_memory().used
@@ -2149,7 +2634,7 @@ def _launch_next_cell(scan):
         scan["process"] = process
         scan["active_peak_ram_bytes"] = 0
         scan["active_system_ram_peak_bytes"] = cell["system_ram_before_bytes"]
-        scan["process_identity"] = {"pid": process.pid}
+        scan["process_identity"] = {"pid": process.pid, "cell_id": cell["id"]}
         try:
             process_info = psutil.Process(process.pid)
             scan["process_identity"].update(
@@ -2175,6 +2660,8 @@ def _launch_next_cell(scan):
         scan["log_text_tail"] = ""
         scan["inactivity_detected"] = False
         scan["active_grid_log_metrics"] = _empty_grid_log_metrics()
+        scan["active_max_places"] = 0
+        scan["active_source_job_failed"] = False
         scan["grid_log_line_buffer"] = ""
         scan["source_block_detected"] = False
         scan["active_cpu_seconds"] = 0.0
@@ -2197,9 +2684,20 @@ def start_grid_scan(
     region_bounds,
     maximum_coverage=True,
     cell_timeout_seconds=SCAN_TIMEOUT_SECONDS,
+    *,
+    region_geometry=None,
+    location=None,
+    planner="fixed",
+    scan_mode=SMART,
+    performance_mode="Automatic",
 ):
+    region_shape = polygon(region_geometry) if region_geometry else None
     if not SCANNER.is_file():
         raise FileNotFoundError(f"Không tìm thấy scraper: {SCANNER.name}")
+    if planner == "adaptive":
+        cell_size_m, cells = adaptive_plan(region_bounds, region_geometry, scan_mode)
+    elif region_geometry:
+        cells = polygon_grid(json.dumps(region_geometry), cell_size_m)
     cell_count = len(cells)
     if cell_count < 1:
         raise ValueError("Grid phải có ít nhất một ô.")
@@ -2207,7 +2705,18 @@ def start_grid_scan(
         raise ValueError("Chọn ít nhất một từ khóa hoặc ngành hàng.")
     queries = list(dict.fromkeys(queries))
 
-    run_dir = Path(tempfile.mkdtemp(prefix="merchant_grid_", dir=ROOT))
+    paths = ProjectPaths(ROOT)
+    if paths.configuration():
+        now = datetime.now().astimezone()
+        area = (location or {}).get("name") or (location or {}).get("label") or "custom"
+        run_dir = paths.new_session_path(now, "HCMC", area, queries[0], uuid4().hex[:12])
+        run_dir.mkdir(parents=True, exist_ok=False)
+        atomic_bytes(run_dir / "session_manifest.json", json.dumps({
+            "session_id": run_dir.name, "started": now.isoformat(), "location": location,
+            "bounds": region_bounds, "queries": queries, "planner": planner,
+        }, ensure_ascii=False, indent=2).encode("utf-8"))
+    else:
+        run_dir = Path(tempfile.mkdtemp(prefix="merchant_grid_", dir=ROOT))
     queue = GridQueue(run_dir)
     try:
         (run_dir / "queries.txt").write_text(
@@ -2220,6 +2729,12 @@ def start_grid_scan(
 
     scan = {
         "queue": queue,
+        "planner": planner,
+        "scan_mode": scan_mode,
+        "performance_mode": performance_mode,
+        "calibrated_workers": calibrated_workers(ROOT),
+        "calibrated_cache_workers": calibrated_workers(ROOT, "cell_cache_calibration.json"),
+        "subdivided_regions": 0,
         "cell_count": cell_count,
         "queries": queries,
         "cell_size_m": cell_size_m,
@@ -2233,6 +2748,9 @@ def start_grid_scan(
         "idle_timeout_seconds": IDLE_TIMEOUT_SECONDS,
         "filters": filters,
         "region_bounds": region_bounds,
+        "region_geometry": region_geometry,
+        "region_shape": region_shape,
+        "location": location,
         "records": [],
         "record_batches": {},
         "valid_count": 0,
@@ -2250,6 +2768,9 @@ def start_grid_scan(
         "error": "",
         "run_dir": str(run_dir),
         "run_config": {
+            "planner": planner,
+            "scan_mode": scan_mode,
+            "performance_mode": performance_mode,
             "depth": depth,
             "query_count": len(queries),
             "queries": queries,
@@ -2296,6 +2817,7 @@ def start_grid_scan(
             "reason": "",
         },
     }
+    scan["job_lease"] = SourceLease(run_dir / "scheduler.lock")
     try:
         (run_dir / "scan_config.json").write_text(
             json.dumps(scan["run_config"], ensure_ascii=False, indent=2),
@@ -2303,14 +2825,29 @@ def start_grid_scan(
         )
         _save_checkpoint(scan)
     except (OSError, sqlite3.Error):
+        _release_job(scan)
         shutil.rmtree(run_dir)
         raise
-    _launch_next_cell(scan)
+    try:
+        scan["merchant_store"] = _master_store()
+        scan["merchant_store"].save_scan(scan)
+        _launch_next_cell(scan)
+    except BaseException:
+        if scan["process"] is None:
+            _release_source(scan)
+            _release_job(scan)
+        raise
     return scan
 
 
 def _complete_grid_cell(scan, forced_status=None, error=""):
     process = scan["process"]
+    if forced_status and process is not None and process.poll() is None:
+        scan["error"] = "Gosom chưa thoát; giữ khóa và checkpoint để tránh chạy trùng."
+        _save_checkpoint(scan)
+        return
+    if process is not None and process.poll() is not None:
+        _release_source(scan)
     cell = scan["queue"].get(scan["active_cell_id"])
     if cell is None:
         raise RuntimeError("Không tìm thấy cell đang hoạt động trong hàng đợi.")
@@ -2358,12 +2895,13 @@ def _complete_grid_cell(scan, forced_status=None, error=""):
             cell["error"] = f"{cell['error']} Partial CSV không đọc được: {exc}".strip()
         if forced_status == "timeout" and scan.get("use_scan_history"):
             try:
-                _remember_cell(scan, cell, ScanHistory(ROOT / "scan_history.sqlite3"))
+                _remember_cell(scan, cell, ScanHistory(_scan_history_path()))
             except (OSError, sqlite3.Error) as exc:
                 _record_scan_log(scan, cell, f"Không lưu được ID từ kết quả một phần: {exc}")
         circuit_open = _track_discovery_outcome(scan, cell)
         _save_cell_discovery_metrics(scan, cell)
         _record_scan_log(scan, cell, log_text)
+        _reconcile_cell_recovery(scan, cell)
         scan["queue"].save(cell)
         if forced_status == "timeout" and scan["timeouts"] == timeouts_before_log:
             scan["timeouts"] += 1
@@ -2396,6 +2934,7 @@ def _complete_grid_cell(scan, forced_status=None, error=""):
             cell["error"] = f"{cell['error']} Partial CSV không đọc được: {exc}"
         _save_cell_discovery_metrics(scan, cell)
         _record_scan_log(scan, cell, log_text)
+        _reconcile_cell_recovery(scan, cell)
         scan["queue"].save(cell)
         scan["process"] = None
         scan["process_identity"] = None
@@ -2406,7 +2945,7 @@ def _complete_grid_cell(scan, forced_status=None, error=""):
     try:
         if process.returncode == 0:
             _read_completed_scan_csv(scan["active_output_path"])
-        _collect_cell_results(scan, cell)
+        _collect_cell_results(scan, cell, allow_partial=process.returncode != 0)
     except (OSError, UnicodeError, csv.Error, ValueError) as exc:
         cell = scan["queue"].get(cell["id"]) or cell
         cell["status"] = "failed"
@@ -2418,26 +2957,31 @@ def _complete_grid_cell(scan, forced_status=None, error=""):
             pass
     else:
         cell = scan["queue"].get(cell["id"]) or cell
-        if process.returncode == 0:
+        if process.returncode == 0 and not scan.get("active_source_job_failed"):
             cell["status"] = "done"
         else:
             cell["status"] = "failed"
-            cell["error"] = f"Scraper exit code {process.returncode}."
+            cell["error"] = (f"Scraper exit code {process.returncode}." if process.returncode
+                             else "Gosom reported failed source jobs.")
             scan["failed_cells"] += 1
 
+    if cell["status"] == "done" and not _storage_ready(scan, cell):
+        return
     if scan.get("use_scan_history") and cell["status"] == "done":
         try:
-            history = ScanHistory(ROOT / "scan_history.sqlite3")
+            history = ScanHistory(_scan_history_path())
             output_path = scan["active_output_path"]
             signature = history.signature(scan, cell, SCANNER)
-            _remember_cell(scan, cell, history, (signature, output_path))
+            _remember_cell(scan, cell, history, (signature, output_path, scan.get("active_max_places", 0)))
         except (OSError, sqlite3.Error, csv.Error, UnicodeError, ValueError) as exc:
             _record_scan_log(scan, cell, f"Không lưu được bộ nhớ truy vấn: {exc}")
 
     circuit_open = _track_discovery_outcome(scan, cell)
     _save_cell_discovery_metrics(scan, cell)
     _record_scan_log(scan, cell, log_text)
-    scan["queue"].save(cell)
+    cell["max_places"] = scan.get("active_max_places", 0)
+    _reconcile_cell_recovery(scan, cell)
+    _settle_grid_cell(scan, cell)
     scan["process"] = None
     scan["process_identity"] = None
     scan["active_cell_id"] = ""
@@ -2453,7 +2997,22 @@ def _render_scan_status():
     if not scan:
         return
     _upgrade_scan_grid_log_metrics(scan)
+    monitored = time.monotonic()
+    if monitored - scan.get("telemetry_at", -10) >= 3:
+        _grid_resources(scan)
+        scan["passive_health"] = passive_health()
+        scan["telemetry_at"] = monitored
     if scan["status"] == "running":
+        pause_path = os.environ.get("SOLASO_DISCOVERY_PAUSE_FILE")
+        if pause_path:
+            request = Path(pause_path)
+            try:
+                age = time.time() - json.loads(request.read_text(encoding="utf-8"))["requested"]
+                request.unlink(missing_ok=True)
+                if 0 <= age <= 120:
+                    _request_grid_control(scan, "pause")
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         _update_resources(scan)
         if scan["process"] is None:
             status_before = scan["status"]
@@ -2487,7 +3046,7 @@ def _render_scan_status():
             if _full_app_refresh_due(scan):
                 st.rerun()
             cell_timeout = scan.get("cell_timeout_seconds")
-            if cell_timeout is not None and elapsed >= cell_timeout:
+            if cell_timeout is not None and elapsed >= cell_timeout and _watchdog_is_idle(scan):
                 _terminate_scan(scan)
                 _complete_grid_cell(
                     scan,
@@ -2509,6 +3068,7 @@ def _render_scan_status():
     counts = scan["queue"].counts()
     total_cells = scan["cell_count"]
     done_cells = counts.get("done", 0)
+    split_cells = counts.get("subdivided", 0)
     error_cells = sum(
         counts.get(cell_status, 0)
         for cell_status in ("failed", "timeout", "blocked")
@@ -2519,26 +3079,65 @@ def _render_scan_status():
     )
     current = scan["active_cell_id"] or "—"
     st.progress(
-        min((done_cells + error_cells) / max(total_cells, 1), 1.0),
-        text=f"Đã xử lý {done_cells + error_cells:,}/{total_cells:,} cell",
+        min((done_cells + split_cells + error_cells) / max(total_cells, 1), 1.0),
+        text=f"Đã xử lý {done_cells + split_cells + error_cells:,}/{total_cells:,} vùng",
     )
     progress_cols = st.columns(6)
-    progress_cols[0].metric("Tổng số cell", total_cells)
-    progress_cols[1].metric("Đã hoàn thành", done_cells)
-    progress_cols[2].metric("Số cell lỗi", error_cells)
-    progress_cols[3].metric("Còn lại", remaining_cells)
-    progress_cols[4].metric("Merchant hợp lệ", scan.get("valid_count", 0))
+    progress_cols[0].metric("Vùng đã lập lịch", total_cells)
+    progress_cols[1].metric("Vùng hoàn thành", done_cells)
+    progress_cols[2].metric("Vùng lỗi", error_cells)
+    progress_cols[3].metric("Vùng đã chia", split_cells)
+    progress_cols[4].metric("Vùng còn lại", remaining_cells)
     rate_label = "Merchant hợp lệ/phút"
     rate_count = scan.get("valid_count", 0)
     if scan.get("use_scan_history"):
         rate_label = "Merchant ID mới/phút"
         rate_count = _new_merchant_count(scan)
+    if store := scan.get("merchant_store"):
+        try:
+            rate_count = store.new_in_scan(Path(scan["run_dir"]).name)
+            rate_label = "Merchant mới duy nhất/phút"
+        except (OSError, sqlite3.Error):
+            pass
     progress_cols[5].metric(rate_label, round(rate_count * 60 / max(elapsed, 1), 2))
+    specs = hardware()
+    monitored = scan.get("latest_resources", {})
+    processes, browsers, network = scan.get("passive_health", (0, 0, False))
+    hardware_cols = st.columns(4)
+    hardware_cols[0].metric("CPU", f"{monitored.get('cpu', 0):.0f}%")
+    hardware_cols[1].metric("RAM khả dụng", f"{monitored.get('available_ram', 0) / 1024**3:.1f} GiB")
+    hardware_cols[2].metric("Worker Gosom", int(scan.get("process") is not None))
+    hardware_cols[3].metric("Xử lý SQLite", f"{scan.get('written_rows', 0) / max(scan.get('write_seconds', 0), .001):,.0f} hàng/s")
+    estimated = elapsed * remaining_cells / max(done_cells + split_cells + error_cells, 1)
+    eta = f"{estimated / 60:.1f} phút" if done_cells + split_cells + error_cells else "—"
+    st.caption(
+        f"{specs['cpu']} · {specs['physical']} nhân/{specs['logical']} luồng · "
+        f"{scan.get('performance_mode', 'Automatic')} · RAM tổng {specs['ram'] / 1024**3:.1f} GiB · "
+        f"Đĩa trống {monitored.get('disk_free', 0) / 1024**3:.1f}/{monitored.get('disk_total', 0) / 1024**3:.1f} GiB · "
+        f"{processes} tiến trình, {browsers} tiến trình trình duyệt · "
+        f"Mạng: {'giao diện đang lên' if network else 'không thấy giao diện hoạt động'}"
+    )
+    st.caption(
+        f"Luồng cục bộ lần ghi gần nhất: {scan.get('local_workers', 1)} · "
+        f"RAM cây Gosom hiện tại {scan.get('current_ram_bytes', 0) / 1048576:.0f} MiB · "
+        f"Checkpoint {scan.get('last_checkpoint_at', '—')} · ETA hàng đợi hiện tại {eta}"
+    )
+    st.caption(f"Chờ: {counts.get('pending', 0):,} · Đang xử lý: {counts.get('running', 0):,} · "
+               f"Đã hoàn tất: {done_cells + split_cells:,} · Lỗi: {error_cells:,}")
     duplicates = scan.get("duplicate_count", 0)
     in_region = scan.get("in_region_count", 0)
+    cache_hits = scan.get("reused_query_count", 0)
+    successful = done_cells + split_cells
+    latest = scan.get("last_cell_discovery") or {}
+    if latest.get("raw"):
+        st.caption(f"Ô gần nhất {latest['id']}: {latest['inside_cell'] / latest['raw']:.1%} trong ô · "
+                   f"{latest['inside_target'] / latest['raw']:.1%} trong toàn vùng mục tiêu.")
     st.caption(
         f"Tỷ lệ trùng trong vùng: {duplicates / max(in_region, 1):.1%} · "
-        f"Truy vấn theo ô đã dùng lại: {scan.get('reused_query_count', 0):,}"
+        f"Cache hit vùng hoàn tất: {cache_hits / max(successful, 1):.1%} ({cache_hits:,}/{successful:,}) · "
+        f"Merchant hợp lệ: {scan.get('valid_count', 0):,} · "
+        f"Worker đọc cache đợt gần nhất: {scan.get('cache_workers_last', 0)} · "
+        f"Lượt truy vấn từ khóa đã lên lịch còn lại: {remaining_cells * len(scan['queries']):,}"
     )
     st.write(
         f"Trạng thái: **{scan['status']}** · Ô đang chạy: **{current}** "
@@ -2556,17 +3155,16 @@ def _render_scan_status():
             f"{resource_state.get('reason', '')} RAM khả dụng {available_mb:.0f} MB, "
             f"CPU toàn máy {resource_state.get('cpu_percent', 0):.0f}%. "
             f"Tiếp tục sau 60 giây với RAM ≥ {resume_mb:.0f} MB "
-            f"và CPU ≤ {AutoPerformanceManager.RESUME_CPU_PERCENT}%."
+            "và CPU ổn định dưới ngưỡng chế độ đang chọn."
         )
     if scan["status"] == "running":
-        if st.button("Dừng quét lưới", key="stop_grid_scan"):
-            message = "Đã dừng theo yêu cầu người dùng."
-            if scan["process"] is None:
-                _finish_grid_scan(scan, "stopped", message)
-            else:
-                _terminate_scan(scan)
-                _complete_grid_cell(scan, "stopped", message)
-            st.rerun()
+        controls = st.columns(2)
+        controls[0].button("Tạm dừng sau ô hiện tại", key="pause_grid_scan",
+                           on_click=_request_grid_control, args=(scan, "pause"))
+        controls[1].button("Dừng sau ô hiện tại", key="stop_grid_scan",
+                           on_click=_request_grid_control, args=(scan, "stop"))
+        if scan.get("control_request"):
+            st.caption("Đã nhận yêu cầu. Scheduler sẽ lưu ô đang chạy trước khi chuyển trạng thái.")
     if scan.get("error"):
         st.error(scan["error"])
     grid_totals = _normalize_grid_log_metrics(
@@ -2646,27 +3244,11 @@ def _format_mb(value):
 def _coverage_status_label(cell):
     if cell.get("coverage_status") == "verified":
         return "Đã xác minh độc lập"
+    if cell.get("coverage_status") == "needs_review":
+        return "Còn tín hiệu, cần kiểm tra"
     if cell.get("status") == "done":
         return "Chưa xác minh độ bao phủ"
     return "Chưa thể xác minh"
-
-
-def _map_center(records, region_bounds=None):
-    if region_bounds is not None:
-        min_lat, min_lon, max_lat, max_lon = region_bounds
-        return (min_lat + max_lat) / 2, (min_lon + max_lon) / 2
-    points = []
-    for record in records:
-        latitude = _number(record, "latitude", float)
-        longitude = _number(record, "longitude", float)
-        if latitude is not None and longitude is not None:
-            points.append((latitude, longitude))
-    if points:
-        return (
-            sum(point[0] for point in points) / len(points),
-            sum(point[1] for point in points) / len(points),
-        )
-    return 0.0, 0.0
 
 
 def _verified_osm_match(osm, gosom_records):
@@ -2690,25 +3272,24 @@ def _verified_osm_match(osm, gosom_records):
     return False
 
 
-def _render_map(center, region_bounds, cells, records, drawing_enabled, *, focus=None, osm_rows=()):
-    zoom = 14
-    if focus:
-        center, zoom = cell_search_view(focus["bounds"])
-    map_view = folium.Map(
-        location=center,
-        zoom_start=zoom,
-        control_scale=True,
-        tiles="OpenStreetMap",
+def _render_map(region_bounds, cells, records, drawing_enabled, *, focus=None, osm_rows=(),
+                region_geometry=None, map_version=0, name="scanner"):
+    map_view, key, remember = viewport_map(
+        name, context=(map_version, focus["id"] if focus else None, region_bounds),
+        area=focus["bounds"] if focus else region_bounds, layout=drawing_enabled,
     )
+    areas = folium.FeatureGroup(name="Vùng quét")
     if region_bounds is not None:
         min_lat, min_lon, max_lat, max_lon = region_bounds
-        folium.Rectangle(
-            bounds=((min_lat, min_lon), (max_lat, max_lon)),
-            color="#1f77b4",
-            weight=2,
-            fill=False,
-            tooltip="Selected scan region",
-        ).add_to(map_view)
+        if region_geometry:
+            folium.GeoJson(region_geometry, style_function=lambda _: {
+                "color": "#1765a2", "weight": 3, "fillOpacity": 0.12,
+            }).add_to(areas)
+        else:
+            folium.Rectangle(
+                bounds=((min_lat, min_lon), (max_lat, max_lon)),
+                color="#1f77b4", weight=2, fill=False,
+            ).add_to(areas)
 
     colors = {
         "pending": "#8c8c8c",
@@ -2723,6 +3304,11 @@ def _render_map(center, region_bounds, cells, records, drawing_enabled, *, focus
     for cell in visible_cells:
         south, west, north, east = cell["bounds"]
         color = colors.get(cell["status"], colors["pending"])
+        if cell.get("geometry"):
+            folium.GeoJson(cell["geometry"], style_function=lambda _, color=color: {
+                "color": color, "weight": 1, "fillOpacity": 0.15,
+            }, tooltip=folium.Tooltip(f"{cell['id']} · {cell['status']}")).add_to(areas)
+            continue
         folium.Rectangle(
             bounds=((south, west), (north, east)),
             color=color,
@@ -2734,38 +3320,38 @@ def _render_map(center, region_bounds, cells, records, drawing_enabled, *, focus
                 f"{cell['id']} · {cell['status']} · {_coverage_status_label(cell)} "
                 f"· raw: {cell['raw_count']}"
             ),
-        ).add_to(map_view)
+        ).add_to(areas)
 
-    markers = MarkerCluster(name="Gosom").add_to(map_view)
-    visible_records = records if focus else itertools.islice(records, MAX_MAP_MERCHANT_MARKERS)
-    for record in visible_records:
-        latitude = _number(record, "latitude", float)
-        longitude = _number(record, "longitude", float)
-        if latitude is None or longitude is None:
-            continue
+    merchants = folium.FeatureGroup(name="Merchant")
+    markers = MarkerCluster().add_to(merchants)
+    valid_records = ((record, point) for record in records if (point := map_point(record)))
+    for record, point in valid_records if focus else itertools.islice(valid_records, MAX_MAP_MERCHANT_MARKERS):
         title = html.escape(record.get("title", "") or "Merchant")
         folium.Marker(
-            location=(latitude, longitude),
+            location=point,
             tooltip=title,
             popup=folium.Popup(title, max_width=300),
         ).add_to(markers)
 
+    layers = [areas, merchants]
     if osm_rows:
-        osm_layer = MarkerCluster(name="OpenStreetMap · ODbL").add_to(map_view)
+        osm_group = folium.FeatureGroup(name="OpenStreetMap · ODbL")
+        osm_layer = MarkerCluster().add_to(osm_group)
         for row in osm_rows:
-            if _verified_osm_match(row, records):
+            point = map_point(row)
+            if point is None or _verified_osm_match(row, records):
                 continue
             name = html.escape(row.get("name") or row["category"])
             folium.Marker(
-                location=(row["latitude"], row["longitude"]),
+                location=point,
                 tooltip=f"{name} · OpenStreetMap",
                 icon=folium.Icon(color="green"),
             ).add_to(osm_layer)
-        folium.LayerControl().add_to(map_view)
+        layers.append(osm_group)
 
     options = {
         "polyline": False,
-        "polygon": False,
+        "polygon": drawing_enabled,
         "circle": False,
         "marker": False,
         "circlemarker": False,
@@ -2778,11 +3364,14 @@ def _render_map(center, region_bounds, cells, records, drawing_enabled, *, focus
     ).add_to(map_view)
     return st_folium(
         map_view,
-        key=f"grid_map_{focus['id']}" if focus else "grid_map",
+        key=key,
+        on_change=remember,
         height=570,
         width=None,
         use_container_width=True,
-        returned_objects=("all_drawings", "last_active_drawing"),
+        feature_group_to_add=layers,
+        layer_control=folium.LayerControl() if osm_rows else None,
+        returned_objects=("all_drawings", "last_active_drawing", "bounds", "zoom"),
     )
 
 
@@ -2812,7 +3401,10 @@ def _render_scanner():
     scan = st.session_state.get("grid_scan")
     competing_pid = None if scan and scan["status"] == "running" else _running_gosom_pid()
     try:
-        if scan and scan["status"] == "blocked":
+        retry_checkpoint = st.session_state.get("recovery_resume_checkpoint")
+        if retry_checkpoint and not (scan and scan["status"] == "running"):
+            checkpoint_path = Path(retry_checkpoint)
+        elif scan and scan["status"] == "blocked":
             checkpoint_path = None
         elif scan and scan.get("run_dir"):
             checkpoint_path = Path(scan["run_dir"]) / "checkpoint.json"
@@ -2823,9 +3415,8 @@ def _render_scanner():
         st.warning(f"Không thể đọc checkpoint: {exc}")
     if not (scan and scan["status"] == "running") and checkpoint_path:
         if competing_pid is not None:
-            st.warning(f"Không thể tiếp tục checkpoint khi Gosom đang chạy (PID {competing_pid}).")
-        if st.button("Tiếp tục lượt quét đã lưu", key="resume_grid_scan",
-                     disabled=RESEARCH_WORKER_LOCK.locked() or competing_pid is not None):
+            st.info(f"Gosom PID {competing_pid} đang chạy. Tiếp tục sẽ kiểm tra quyền sở hữu và kết nối lại nếu khớp.")
+        if st.button("Tiếp tục hoặc kết nối lại lượt quét", key="resume_grid_scan"):
             try:
                 resumed_scan = _load_grid_checkpoint(checkpoint_path)
             except (
@@ -2838,10 +3429,17 @@ def _render_scanner():
                 st.error(f"Không thể resume lượt quét: {exc}")
             else:
                 st.session_state.grid_scan = resumed_scan
+                st.session_state.pop("recovery_resume_checkpoint", None)
                 st.session_state.selected_region = tuple(
                     resumed_scan["region_bounds"]
                 )
+                st.session_state.selected_geometry = resumed_scan.get("region_geometry")
+                st.session_state.selected_location = resumed_scan.get("location") or {}
+                st.session_state.location_map_version = st.session_state.get("location_map_version", 0) + 1
                 st.session_state.source_mode_v3 = "Quét theo lưới"
+                st.session_state.scan_mode_citywide = resumed_scan.get("scan_mode", SMART)
+                st.session_state.grid_fixed_advanced = resumed_scan["planner"] == "fixed"
+                st.session_state.scan_performance_mode = resumed_scan.get("performance_mode", "Automatic")
                 st.session_state.disable_cell_timeout = (
                     resumed_scan["cell_timeout_seconds"] is None
                 )
@@ -2857,7 +3455,7 @@ def _render_scanner():
     source_mode = st.radio(
         "Nguồn dữ liệu",
         ("CSV hiện có", "Quét theo lưới"),
-        index=0,
+        index=1,
         key="source_mode_v3",
         horizontal=True,
         disabled=is_running,
@@ -2890,37 +3488,40 @@ def _render_scanner():
     )
     custom_keywords = _parse_custom_keywords(custom_text)
 
-    location_cols = st.columns(4)
-    location_parts = [
-        location_cols[0].text_input(
-            "Thành phố", key="city", disabled=is_running
-        ).strip(),
-        location_cols[1].text_input("Quận", key="district", disabled=is_running).strip(),
-        location_cols[2].text_input("Phường", key="ward", disabled=is_running).strip(),
-        location_cols[3].text_input(
-            "Tên đường", key="street", disabled=is_running
-        ).strip(),
-    ]
+    location_parts = []
+    if source_mode == "Quét theo lưới":
+        render_location_selector(is_running)
+        scan = st.session_state.get("grid_scan")
+    else:
+        location_cols = st.columns(4)
+        location_parts = [col.text_input(label, key=key, disabled=is_running).strip()
+                          for col, (label, key) in zip(location_cols, (
+                              ("Thành phố", "city"), ("Quận", "district"),
+                              ("Phường", "ward"), ("Tên đường", "street"),
+                          ))]
 
     maximum_coverage = True
     cell_timeout_seconds = SCAN_TIMEOUT_SECONDS
     target = None
+    planner = "adaptive"
+    scan_mode = SMART
+    performance_mode = "Automatic"
     if source_mode == "Quét theo lưới":
-        st.caption(
-            "Maximum Coverage luôn bật: không giới hạn tổng Merchant/cell ở "
-            "cấp ứng dụng và tiếp tục qua toàn bộ cell."
-        )
-        disable_cell_timeout = st.checkbox(
-            "Tắt timeout 900 giây mỗi ô (watchdog không hoạt động vẫn áp dụng)",
-            key="disable_cell_timeout",
-            disabled=is_running,
-        )
-        if disable_cell_timeout:
-            cell_timeout_seconds = None
-        st.caption(
-            f"Watchdog dừng cell không có tiến triển sau "
-            f"{IDLE_TIMEOUT_SECONDS // 60} phút; concurrency vẫn bằng 1."
-        )
+        performance_mode = st.selectbox("Chế độ tài nguyên", PERFORMANCE_MODES,
+                                        key="scan_performance_mode", disabled=is_running)
+        scan_mode = st.radio("Chế độ quét", SCAN_MODES, index=1, horizontal=True,
+                             key="scan_mode_citywide", disabled=is_running)
+        with st.expander("Lập vùng nâng cao"):
+            fixed = st.checkbox(FIXED_GRID, key="grid_fixed_advanced", disabled=is_running)
+        planner = scan.get("planner", "fixed") if is_running else ("fixed" if fixed else "adaptive")
+        if is_running:
+            scan_mode = scan.get("scan_mode", SMART)
+        if planner == "fixed":
+            st.caption("Fixed Grid xử lý toàn bộ ô giao với vùng đã chọn.")
+            if st.checkbox("Tắt timeout 900 giây mỗi ô", key="disable_cell_timeout", disabled=is_running):
+                cell_timeout_seconds = None
+        else:
+            st.caption("Giữ nguyên vùng chọn. Lượt quét chia theo mật độ quan sát, bão hòa kết quả hoặc đối chiếu OSM.")
     filter_cols = st.columns(2)
     require_phone = filter_cols[0].checkbox(
         "Danh sách BD cuối: chỉ lấy có số điện thoại",
@@ -2940,7 +3541,7 @@ def _render_scanner():
 
     cell_size_m = 200
     depth = 1
-    if source_mode == "Quét theo lưới":
+    if source_mode == "Quét theo lưới" and planner == "fixed":
         size_label = st.selectbox(
             "Kích thước ô lưới",
             ("200m", "300m", "500m", "Tùy chỉnh"),
@@ -2972,25 +3573,33 @@ def _render_scanner():
         )
 
     region_bounds = st.session_state.get("selected_region")
+    region_geometry = st.session_state.get("selected_geometry")
+    selected_location = st.session_state.get("selected_location") or {}
+    region_shape = polygon(region_geometry) if region_geometry else None
     preview_cells = []
     grid_error = ""
     if source_mode == "Quét theo lưới" and region_bounds is not None:
         try:
-            preview_cells = make_grid(region_bounds, cell_size_m)
+            if planner == "adaptive":
+                cell_size_m, preview_cells = adaptive_plan(region_bounds, region_geometry, scan_mode)
+            else:
+                preview_cells = (polygon_grid(json.dumps(region_geometry), cell_size_m)
+                                 if region_shape is not None else make_grid(region_bounds, cell_size_m))
         except ValueError as exc:
             grid_error = str(exc)
             st.error(grid_error)
 
     if source_mode == "Quét theo lưới":
         st.caption(
-            "Vẽ hình chữ nhật trên bản đồ. Ô chạy tuần tự (concurrency=1); "
-            "vùng vẽ là phạm vi mục tiêu, còn mỗi ô chỉ là đơn vị lập lịch. "
-            "Kết quả được lọc theo toàn bộ vùng đã chọn, không loại Merchant "
-            "chỉ vì tọa độ nằm ngoài bbox của cell tìm kiếm."
+            "Chọn địa danh hoặc vẽ vùng trên bản đồ. Ô chạy tuần tự và kết quả "
+            "được lọc theo ranh giới đã chọn."
         )
     matching_scan = bool(
         scan
         and scan.get("region_bounds") == region_bounds
+        and scan.get("region_geometry") == region_geometry
+        and scan.get("planner", "fixed") == planner
+        and (planner == "fixed" or scan.get("scan_mode", SMART) == scan_mode)
         and scan.get("cell_size_m") == cell_size_m
     )
     if matching_scan:
@@ -3042,6 +3651,8 @@ def _render_scanner():
         exclude_closed=exclude_closed,
         target=None,
         region_bounds=region_filter,
+        region_shape=(scan.get("region_shape") if scan else region_shape)
+        if source_mode == "Quét theo lưới" else None,
     )
     if require_phone:
         leads, metrics = filter_records(
@@ -3056,14 +3667,14 @@ def _render_scanner():
             exclude_closed=exclude_closed,
             target=None,
             region_bounds=region_filter,
+            region_shape=(scan.get("region_shape") if scan else region_shape)
+            if source_mode == "Quét theo lưới" else None,
         )
     else:
         leads, metrics = discovery_leads, discovery_metrics
     processing_seconds = time.perf_counter() - started
     metrics["raw"] = raw_count
 
-    center_records = leads if leads else existing_records
-    center = _map_center(center_records, region_bounds)
     focus = None
     osm_rows = []
     map_records = discovery_leads
@@ -3087,6 +3698,10 @@ def _render_scanner():
             )
             if snapshot:
                 osm_rows = snapshot["merchants"]
+                if region_shape is not None:
+                    osm_rows = [row for row in osm_rows
+                                if covers(region_shape, row["latitude"], row["longitude"])]
+                clipped_osm = len(snapshot["merchants"]) - len(osm_rows)
                 matches = sum(_verified_osm_match(row, map_records) for row in osm_rows)
                 st.caption(
                     f"Overpass · {snapshot['raw']} ứng viên · {snapshot['inside_cell']} trong ô · "
@@ -3095,6 +3710,8 @@ def _render_scanner():
                     f"{matches} khớp Gosom · {snapshot['elapsed_seconds']:.2f}s · "
                     f"{snapshot['osm_timestamp'] or '—'}"
                 )
+                if clipped_osm:
+                    st.caption(f"{clipped_osm:,} đối tượng OSM ngoài đa giác đã được lọc.")
                 st.markdown(
                     f"[{OSM_ATTRIBUTION['attribution']}]({OSM_ATTRIBUTION['license_url']}) · "
                     f"{OSM_ATTRIBUTION['license']}"
@@ -3109,29 +3726,38 @@ def _render_scanner():
     elif len(map_records) > MAX_MAP_MERCHANT_MARKERS:
         st.caption(f"Bản đồ tổng quan hiển thị {MAX_MAP_MERCHANT_MARKERS:,}/{len(map_records):,} điểm.")
     map_data = _render_map(
-        center,
         region_bounds if source_mode == "Quét theo lưới" else None,
         scan_cells if source_mode == "Quét theo lưới" else [],
         map_records,
         drawing_enabled=source_mode == "Quét theo lưới" and not is_running,
         focus=focus,
         osm_rows=osm_rows,
+        region_geometry=region_geometry if source_mode == "Quét theo lưới" else None,
+        map_version=st.session_state.get("location_map_version", 0),
+        name="scanner" if source_mode == "Quét theo lưới" else "discovery",
     )
     if source_mode == "Quét theo lưới" and not is_running:
         try:
             feature = _feature_from_map(map_data)
             if feature:
-                new_bounds = bounds_from_feature(feature)
-                if new_bounds != region_bounds:
-                    st.session_state.selected_region = new_bounds
-                    st.session_state.pop("grid_scan", None)
+                drawn = polygon(feature.get("geometry", feature))
+                if region_shape is None or not drawn.equals(region_shape):
+                    set_target(drawn, "Vùng vẽ thủ công")
                     st.rerun()
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             st.error(f"Không đọc được vùng vẽ: {exc}")
 
     if source_mode == "Quét theo lưới":
+        if region_shape is not None:
+            st.write(selected_location.get("name") or "Vùng quét")
+            detail = f"{square_km(region_shape):,.2f} km²"
+            if selected_location.get("distance"):
+                detail += f" · {selected_location['distance']} m mỗi bên đường"
+            if selected_location.get("source"):
+                detail += f" · {selected_location['source']}"
+            st.caption(detail)
         region_cols = st.columns(3)
-        region_cols[0].metric("Grid cells", len(preview_cells))
+        region_cols[0].metric("Vùng khởi tạo" if planner == "adaptive" else "Ô lưới", len(preview_cells))
         region_cols[1].metric("Từ khóa", len([*categories, *custom_keywords]))
         region_cols[2].metric("Hàng CSV đã ghi", raw_count)
         if region_bounds and LOCAL_OSM_INDEX.is_file():
@@ -3142,6 +3768,11 @@ def _render_scanner():
                     except (OSError, sqlite3.Error, ValueError) as exc:
                         st.warning(str(exc))
                     else:
+                        if region_shape is not None:
+                            local_result["merchants"] = [
+                                row for row in local_result["merchants"]
+                                if covers(region_shape, row["latitude"], row["longitude"])
+                            ]
                         st.session_state["local_osm_result"] = (region_bounds, local_result)
                 last_local = st.session_state.get("local_osm_result")
                 if last_local and last_local[0] == region_bounds:
@@ -3155,31 +3786,19 @@ def _render_scanner():
                     ))
                     st.dataframe(local_result["merchants"], hide_index=True)
         if region_bounds is None:
-            st.warning("Vẽ một hình chữ nhật để tạo grid.")
-        elif len(preview_cells) > MAX_MAP_CELLS:
+            st.warning("Chọn địa danh hoặc vẽ hình chữ nhật hay đa giác để tạo lưới.")
+        elif planner == "fixed" and len(preview_cells) > MAX_MAP_CELLS:
             st.warning(
                 f"Vùng có {len(preview_cells):,} cell. Bản đồ chỉ hiển thị tối đa "
                 f"{MAX_MAP_CELLS} cell cùng lúc; có thể tiếp tục quét toàn vùng."
             )
-        if region_bounds is not None and st.button(
-            "Xóa vùng chọn", disabled=is_running, key="clear_region"
-        ):
-            st.session_state.pop("selected_region", None)
-            st.session_state.pop("grid_scan", None)
-            st.rerun()
-
-        query_location = [] if source_mode == "Quét theo lưới" else location_parts
-        queries = build_queries([*categories, *custom_keywords], query_location)
-        if source_mode == "Quét theo lưới" and any(location_parts):
-            st.info(
-                "Grid dùng vùng vẽ làm phạm vi địa lý; địa danh nhập dạng text "
-                "không được nối vào query để tránh xung đột với vùng chọn."
-            )
+        queries = build_queries([*categories, *custom_keywords], [])
+        if region_bounds and planner == "adaptive":
+            st.caption(f"Ước tính ban đầu: {len(preview_cells) * len(queries):,} lượt tìm theo từ khóa. "
+                       "Vùng con chỉ được thêm khi có tín hiệu. Hoàn tất hàng đợi không xác nhận bao phủ toàn bộ.")
         start_blockers = _grid_start_blockers(
             is_running, region_bounds, preview_cells, grid_error, queries
         )
-        if RESEARCH_WORKER_LOCK.locked():
-            start_blockers.append("Deep Search đang chạy.")
         if competing_pid is not None:
             start_blockers.append(f"Gosom đang chạy trong lượt khác (PID {competing_pid}).")
         if start_blockers:
@@ -3204,6 +3823,11 @@ def _render_scanner():
                     region_bounds,
                     maximum_coverage=maximum_coverage,
                     cell_timeout_seconds=cell_timeout_seconds,
+                    region_geometry=region_geometry,
+                    location=selected_location,
+                    planner=planner,
+                    scan_mode=scan_mode,
+                    performance_mode=performance_mode,
                 )
                 st.session_state.grid_scan = started_scan
                 if started_scan["status"] == "complete":
@@ -3442,9 +4066,16 @@ def _render_scanner():
             workbook_bytes = build_workbook(
                 export_records, source_label, scan_date
             )
-            OUTPUT.write_bytes(workbook_bytes)
+            if PATHS.configuration():
+                destination = PATHS.directory("exports") / "discovery" / (
+                    f"{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex[:8]}_{OUTPUT.name}"
+                )
+                destination.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                destination = OUTPUT
+            verified_excel(destination, workbook_bytes, len(export_records))
             st.session_state.export_bytes = workbook_bytes
-            st.success(f"Đã lưu {OUTPUT.name} trong thư mục dự án.")
+            st.success(f"Đã lưu {destination.name}.")
         except (OSError, ValueError, KeyError) as exc:
             st.error(f"Không thể tạo Excel: {exc}")
     if st.session_state.get("export_bytes"):
@@ -3459,16 +4090,31 @@ def _render_scanner():
 
 def main():
     st.set_page_config(page_title="Merchant Lead Scanner", layout="wide")
-    discovery, research = st.tabs(("Discovery", "Deep Search"))
+    master = _master_store()
+    discovery, research, local, recovery, manager = st.tabs(
+                                        ("Discovery", "Deep Search", "Local Database", "Khôi phục", "Quản lý dữ liệu"),
+                                        key="merchant_tabs", on_change="rerun")
     with discovery:
         _render_scanner()
     with research:
         render_deep_search(
             ENRICHMENT_DB,
             st.session_state.get("grid_scan"),
-            lambda: _read_scan_csv(ROOT / "grid_scan_latest.csv")[0],
+            lambda: _read_scan_csv(_discovery_csv_directory() / "grid_scan_latest.csv")[0],
             build_workbook,
+            master,
         )
+    if local.open:
+        with local:
+            render_local_database(master, ENRICHMENT_DB, st.session_state.get("grid_scan"), build_workbook)
+    if recovery.open:
+        with recovery:
+            render_recovery(ROOT, master, _export_recovery_session, _gosom_workers)
+            queue_panel(ENRICHMENT_DB, master, key="community_leads_recovery")
+    if manager.open:
+        with manager:
+            render_data_manager(PATHS)
+            queue_panel(ENRICHMENT_DB, master, key="community_leads_data_manager")
 
 
 if __name__ == "__main__":

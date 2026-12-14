@@ -13,6 +13,7 @@ __pycache__/
 credentials.json
 
 # Merchant data
+/data/
 *.csv
 *.xlsx
 *.xls
@@ -78,3 +79,24 @@ osm_test.json
 .cache/
 backup/
 snapshot/
+enrichment.sqlite3.research.lock
+/services/searxng/
+/exports/
+/archive/
+/runtime/
+**/scheduler.lock
+**/source_worker.lock
+/dist/
+/build/
+*.download
+*.sqlite*
+*.db-*
+*.parquet
+*.jsonl
+*.cookies
+cookies*.txt
+cookies*.json
+tokens*.json
+*.env
+*.dmp
+*.tmp
